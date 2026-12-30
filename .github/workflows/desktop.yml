@@ -19,6 +19,9 @@ jobs:
           tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
       - run: sudo apt-get update && sudo apt-get install -y clang-19
+      - name: Check desktop kernel matches CLI
+        run: |
+          python3 -c 'from pathlib import Path; src=Path("workflow.blood").read_text().split("\npub fn bench_workflow")[0].replace("namespace blood_observe", "namespace observe_desktop")+"\n"; assert src==Path("desktop/kernel.blood").read_text()'
       - working-directory: desktop
         env:
           BLOOD_CC: clang-19

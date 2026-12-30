@@ -10,8 +10,8 @@ struct State {
 
 fn analyze(input: str) -> str {
     if input.len() > 1048576 { return "Input exceeds 1 MiB" }
-    let encoded = blood_observe.process_json(input) ?? ""
-    let result = std.json.decode<blood_observe.Response>(encoded) catch { std.json.Bad { .. } => return "Invalid JSON" }
+    let encoded = process_json(input) ?? ""
+    let result = std.json.decode<Response>(encoded) catch { std.json.Bad { .. } => return "Invalid JSON" }
     if !result.ok { return result.error.clone() }
     "Errors: ${result.errors} | Total latency: ${result.total_ms} ms | Maximum: ${result.max_ms} ms"
 }
