@@ -1,0 +1,9 @@
+Package {
+    name: "observe_desktop"
+    entry: "observe_desktop.main"
+    toolchain: "0.0.26"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "blood_observe", source: .Git { url: "https://github.com/tarunag10/BloodObserve.git", rev: "86a2a0feb4cc73ca90e24733279fcccf798901f7" }, caps: [.Stdio] }
+    ]
+}
