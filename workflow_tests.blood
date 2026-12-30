@@ -1,0 +1,31 @@
+namespace blood_observe
+
+test "workflow case 1" {
+    let encoded = process_json("{\"items\":[{\"level\":\"info\",\"latency_ms\":8},{\"level\":\"error\",\"latency_ms\":20}]}")?
+    let result = std.json.decode<Response>(encoded)?
+    assert result.ok == true
+    assert result.error == ""
+    assert result.errors == 1
+    assert result.total_ms == 28
+    assert result.max_ms == 20
+}
+
+test "workflow case 2" {
+    let encoded = process_json("{\"items\":[{\"level\":\"debug\",\"latency_ms\":1}]}")?
+    let result = std.json.decode<Response>(encoded)?
+    assert result.ok == false
+    assert result.error == "unknown level"
+    assert result.errors == 0
+    assert result.total_ms == 0
+    assert result.max_ms == 0
+}
+
+test "workflow case 3" {
+    let encoded = process_json("{\"items\":[]}")?
+    let result = std.json.decode<Response>(encoded)?
+    assert result.ok == true
+    assert result.error == ""
+    assert result.errors == 0
+    assert result.total_ms == 0
+    assert result.max_ms == 0
+}
