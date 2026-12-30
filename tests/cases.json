@@ -1,0 +1,52 @@
+[
+  {
+    "input": {
+      "items": [
+        {
+          "level": "info",
+          "latency_ms": 8
+        },
+        {
+          "level": "error",
+          "latency_ms": 20
+        }
+      ]
+    },
+    "expected": {
+      "ok": true,
+      "error": "",
+      "errors": 1,
+      "total_ms": 28,
+      "max_ms": 20
+    }
+  },
+  {
+    "input": {
+      "items": [
+        {
+          "level": "debug",
+          "latency_ms": 1
+        }
+      ]
+    },
+    "expected": {
+      "ok": false,
+      "error": "unknown level",
+      "errors": 0,
+      "total_ms": 0,
+      "max_ms": 0
+    }
+  },
+  {
+    "input": {
+      "items": []
+    },
+    "expected": {
+      "ok": true,
+      "error": "",
+      "errors": 0,
+      "total_ms": 0,
+      "max_ms": 0
+    }
+  }
+]
