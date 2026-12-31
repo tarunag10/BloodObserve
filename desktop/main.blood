@@ -1,19 +1,92 @@
 namespace observe_desktop
 
+priv const SAMPLE: str = "{\"items\":[{\"level\":\"debug\",\"latency_ms\":1},{\"level\":\"info\",\"latency_ms\":7},{\"level\":\"warn\",\"latency_ms\":3},{\"level\":\"error\",\"latency_ms\":5},{\"level\":\"error\",\"latency_ms\":9}]}"
+
 @derive(Eq)
-enum Msg { Edit(str), Analyze, Clear }
+enum Msg { Edit(str), Analyze, LoadSample, Clear }
+
+struct Summary {
+    status: str
+    counts_line: str
+    errors_line: str
+    total_line: str
+    max_line: str
+    avg_line: str
+    p95_line: str
+    rate_line: str
+}
 
 struct State {
-    input: str = "{\"items\":[{\"level\":\"info\",\"latency_ms\":12},{\"level\":\"error\",\"latency_ms\":80}]}"
-    result: str = "Ready"
+    input: str = SAMPLE
+    status: str = "Ready"
+    counts_line: str = "Counts: debug - | info - | warn - | error -"
+    errors_line: str = "Errors: -"
+    total_line: str = "Total latency: -"
+    max_line: str = "Max latency: -"
+    avg_line: str = "Average latency: -"
+    p95_line: str = "P95 latency: -"
+    rate_line: str = "Error rate: -"
+}
+
+fn empty_summary() -> Summary {
+    Summary { status: "Ready", counts_line: "Counts: debug - | info - | warn - | error -", errors_line: "Errors: -", total_line: "Total latency: -", max_line: "Max latency: -", avg_line: "Average latency: -", p95_line: "P95 latency: -", rate_line: "Error rate: -" }
+}
+
+fn analyze_summary(input: str) -> Summary {
+    let out = empty_summary()
+    if input.len() > MAX_INPUT_BYTES {
+        out.status = "Input exceeds 1 MiB"
+        return out
+    }
+    let encoded = process_json(input) ?? ""
+    let r = std.json.decode<Response>(encoded) catch {
+        std.json.Bad { .. } => {
+            out.status = "Invalid JSON"
+            return out
+        }
+    }
+    if !r.ok {
+        out.status = r.error.clone()
+        return out
+    }
+    out.status = "Analysis complete: ${r.event_count} events"
+    out.counts_line = "Counts: debug ${r.debug_count} | info ${r.info_count} | warn ${r.warn_count} | error ${r.error_count}"
+    out.errors_line = "Errors: ${r.errors}"
+    out.total_line = "Total latency: ${r.total_ms} ms"
+    out.max_line = "Max latency: ${r.max_ms} ms"
+    out.avg_line = "Average latency: ${r.avg_ms} ms"
+    out.p95_line = "P95 latency: ${r.p95_ms} ms"
+    out.rate_line = "Error rate: ${r.error_rate_pct}%"
+    out
 }
 
 fn analyze(input: str) -> str {
-    if input.len() > 1048576 { return "Input exceeds 1 MiB" }
-    let encoded = process_json(input) ?? ""
-    let result = std.json.decode<Response>(encoded) catch { std.json.Bad { .. } => return "Invalid JSON" }
-    if !result.ok { return result.error.clone() }
-    "Errors: ${result.errors} | Total latency: ${result.total_ms} ms | Maximum: ${result.max_ms} ms"
+    let r = analyze_summary(input)
+    if !r.status.starts_with("Analysis complete") { return r.status.clone() }
+    "${r.status} | ${r.counts_line} | ${r.errors_line} | ${r.total_line} | ${r.max_line} | ${r.avg_line} | ${r.p95_line} | ${r.rate_line}"
+}
+
+fn reset_state(mut s: State) {
+    let base = empty_summary()
+    s.status = base.status
+    s.counts_line = base.counts_line
+    s.errors_line = base.errors_line
+    s.total_line = base.total_line
+    s.max_line = base.max_line
+    s.avg_line = base.avg_line
+    s.p95_line = base.p95_line
+    s.rate_line = base.rate_line
+}
+
+fn apply_summary(mut s: State, move r: Summary) {
+    s.status = r.status
+    s.counts_line = r.counts_line
+    s.errors_line = r.errors_line
+    s.total_line = r.total_line
+    s.max_line = r.max_line
+    s.avg_line = r.avg_line
+    s.p95_line = r.p95_line
+    s.rate_line = r.rate_line
 }
 
 fn draw(s: State, mut v: ui.View<Msg>) {
@@ -23,28 +96,59 @@ fn draw(s: State, mut v: ui.View<Msg>) {
     let result_style = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.all(16.0), radius: 10.0 })
     v.col("root", ui.Box { h: .Fill, gap: 16.0, style: root }) { mut v =>
         v.text("title", "BloodObserve", title)
-        v.label("Telemetry event analysis")
+        v.label("Aggregate bounded telemetry events by severity and summarize latency.")
         v.field("input", "Telemetry JSON", s.input, ui.FieldSpec { h: .Fixed(42.0) }) { move value => .Edit(move value) }
         v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
-            v.button("analyze", "Analyze events", .Analyze)
+            v.button("analyze", "Analyze", .Analyze)
+            v.button("sample", "Load sample", .LoadSample)
             v.button("clear", "Clear", .Clear)
         }
         v.col("result", ui.Box { style: result_style, gap: 8.0 }) { mut v =>
             v.label("Summary")
-            v.label(s.result)
+            v.label(s.counts_line)
+            v.label(s.errors_line)
+            v.label(s.total_line)
+            v.label(s.max_line)
+            v.label(s.avg_line)
+            v.label(s.p95_line)
+            v.label(s.rate_line)
+            v.label(s.status)
         }
     }
 }
 
 fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     match msg {
-        .Edit(value) => { s.input = value.clone(); s.result = "Ready" }
-        .Analyze => s.result = analyze(s.input)
-        .Clear => { s.input = ""; s.result = "Ready" }
+        .Edit(value) => {
+            s.input = value.clone()
+            reset_state(mut s)
+        }
+        .Analyze => {
+            let r = analyze_summary(s.input)
+            apply_summary(mut s, r)
+        }
+        .LoadSample => {
+            s.input = SAMPLE.clone()
+            reset_state(mut s)
+        }
+        .Clear => {
+            s.input = ""
+            reset_state(mut s)
+        }
     }
     move cmds
 }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost } { ui.run("BloodObserve", 720.0, 340.0, State {}, draw, on) }
+    provide { ui.WindowHost } { ui.run("BloodObserve", 720.0, 560.0, State {}, draw, on) }
+}
+
+pub fn bench_desktop_action(mut b: std.perf.Bencher) -> u64 {
+    let count: u64 = 0
+    let s = State {}
+    while b.step() {
+        let result = analyze(s.input)
+        count = count.wrapping_add(result.len().black_box())
+    }
+    count
 }
