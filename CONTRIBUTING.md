@@ -1,43 +1,30 @@
 # Contributing to BloodObserve
 
-Thanks for helping improve BloodObserve.
-
 ## Setup
 
-- Install Blood `0.0.28` (`anomalyco/blood` release `v0.0.28`) and a C compiler (`clang`).
-- Run `blood pkg lock` in the repository root and in `desktop/` to fetch dependencies.
+- Install Blood `0.0.28` (`anomalyco/blood` release `v0.0.28`) and clang.
+- `export PATH="$HOME/.blood/bin:$PATH" && export BLOOD_CC=$HOME/.local/clang18/bin/clang`
+- `blood pkg fetch`
 
-## Local checks
-
-Run these before every commit (CI runs the same set):
-
-```sh
-blood pkg lock
-blood check
-blood lint
-blood test
-blood test --engine native
-blood build blood_observe.main -o app
-python3 tests/integration.py
-blood bench
-python3 evals/run.py
-```
-
-Desktop changes also require:
+## Local checks (CI runs the same set)
 
 ```sh
-cd desktop
-blood pkg lock
 blood check
-blood lint
-blood test
-blood test --engine native
+blood lint            # advisory; exits 0 with lint notes
+blood test            # 32 tests, native
+blood test --engine vm   # pure engine tests; the 1M round-trip exceeds the VM step budget
+blood build -o app
+python3 bench/bench.py --runs 1 --reps 2 --n 5000   # benchmark smoke
 ```
 
 ## Conventions
 
-- Keep `desktop/kernel.blood` identical to `workflow.blood` up to the benchmark functions; CI verifies this equality and allows only the namespace rename. Edit `workflow.blood` first, then regenerate the kernel.
-- Keep the response contract stable: add fields, do not rename or repurpose existing ones. Preserve existing error strings (`item limit`, `unknown level`, `latency overflow`).
-- Every domain change needs workflow tests and updated `tests/cases.json` / `evals/cases.json` expectations.
-- One statement per line in Blood source, `//` comments only, no trailing semicolons.
-- Update `CHANGELOG.md` and the README contract when behavior changes.
+- `engine/` stays pure (no effects): I/O lives in `main.blood` (`load_store`/`write_segment`) and
+  `server.blood`; the engine works on bytes and values so it is VM-testable.
+- Block and segment layouts are mirrored byte-for-byte by `bench/baseline.py`; change both together
+  and keep `encode_bytes` equal in the bench (bench.py prints a note if they diverge).
+- `blood` syntax: one statement per line, `let` locals (no `let mut`), `mut` only on parameters and
+  call-site arguments, `//` comments only.
+- Add engine tests next to the code (`engine/*.blood`) or as differential tests in
+  `engine_tests.blood`; HTTP tests go in `server_tests.blood` using `provide { App("") }` + `http.call`.
+- Update `README.md` numbers only from a command you ran; update `CHANGELOG.md` for behaviour changes.

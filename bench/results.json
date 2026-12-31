@@ -1,0 +1,589 @@
+{
+ "host": {
+  "platform": "Linux-6.8.0-163-generic-x86_64-with-glibc2.39",
+  "machine": "x86_64",
+  "cpu": "AMD EPYC Processor (with IBPB)",
+  "cores": 8,
+  "mem_gb": 23.5,
+  "python": "3.14.9",
+  "sqlite3": "3.53.1",
+  "blood": "blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)",
+  "timestamp_utc": "2026-12-31T09:53:19+00:00"
+ },
+ "methodology": {
+  "corpus": "bench/corpus.jsonl: 200000 synthetic events from `bloodobserve gen 200000` (fixed seed)",
+  "runs": 3,
+  "reps_per_query": 7,
+  "blood": "./app bench 200000 --file bench/corpus.jsonl --reps 7 (parse + encode + decode + 5 queries)",
+  "python": "python bench/baseline.py bench/corpus.jsonl --reps 7 (same block format, same queries)",
+  "sqlite3": "python bench/sqlite_baseline.py bench/corpus.jsonl --reps 7 (in-memory table, index on (ts_ms, service), SQL queries)",
+  "aggregation": "median over runs of the per-run p50 across reps",
+  "percentiles": "nearest-rank exact over sorted latencies: index = ceil(p/100*n)-1",
+  "cross_check": "result counts (and p95 value, group count) asserted equal across Blood, Python and sqlite3 on every run"
+ },
+ "n": 200000,
+ "medians": {
+  "blood": {
+   "parse_ns": 273891655,
+   "ingest_ns": 203178133,
+   "load_ns": 483275398,
+   "events_per_s": 984357.8983964775,
+   "encode_bytes": 6291748,
+   "raw_bytes": 10061664,
+   "bytes_per_event": 31.45874,
+   "compression_ratio": 1.5991842012744313,
+   "decode_ns": 32637097,
+   "agg_ns": 24621181
+  },
+  "python": {
+   "parse_ns": 1090580889,
+   "ingest_ns": 1793845559,
+   "load_ns": 2845566229,
+   "events_per_s": 111492.31827487552,
+   "encode_bytes": 6291748,
+   "raw_bytes": 10061664,
+   "bytes_per_event": 31.45874,
+   "compression_ratio": 1.5991842012744313,
+   "decode_ns": 771016856,
+   "agg_ns": 977781053
+  },
+  "sqlite3": {
+   "parse_ns": 1239500024,
+   "ingest_ns": 442134486,
+   "load_ns": 1681634510,
+   "events_per_s": 452351.0522995033,
+   "agg_ns": 863557086
+  }
+ },
+ "queries": {
+  "time_range_count": {
+   "blood_count": 79949,
+   "value": 0,
+   "blood_p50_ns": 4786848,
+   "blood_p95_ns": 5110107,
+   "python_p50_ns": 339842242,
+   "python_p95_ns": 358590459,
+   "sqlite3_p50_ns": 4260214,
+   "sqlite3_p95_ns": 4543832
+  },
+  "text_timeout": {
+   "blood_count": 25050,
+   "value": 0,
+   "blood_p50_ns": 11069177,
+   "blood_p95_ns": 12440114,
+   "python_p50_ns": 805586323,
+   "python_p95_ns": 938473331,
+   "sqlite3_p50_ns": 30253132,
+   "sqlite3_p95_ns": 32335709
+  },
+  "service_api": {
+   "blood_count": 90004,
+   "value": 0,
+   "blood_p50_ns": 14009916,
+   "blood_p95_ns": 15077895,
+   "python_p50_ns": 849472345,
+   "python_p95_ns": 980156144,
+   "sqlite3_p50_ns": 15669341,
+   "sqlite3_p95_ns": 17639554
+  },
+  "p95_latency": {
+   "blood_count": 200000,
+   "value": 79,
+   "blood_p50_ns": 17407027,
+   "blood_p95_ns": 18948829,
+   "python_p50_ns": 938134395,
+   "python_p95_ns": 995878814,
+   "sqlite3_p50_ns": 216178677,
+   "sqlite3_p95_ns": 258666309
+  },
+  "group_by_service": {
+   "blood_count": 200000,
+   "value": 4,
+   "blood_p50_ns": 26361638,
+   "blood_p95_ns": 26660945,
+   "python_p50_ns": 953089888,
+   "python_p95_ns": 1072451527,
+   "sqlite3_p50_ns": 898106955,
+   "sqlite3_p95_ns": 1044954110
+  }
+ },
+ "losses": [
+  "time_range_count: Blood p50 4.787 ms slower than sqlite3 4.260 ms"
+ ],
+ "raw_runs": {
+  "blood": [
+   {
+    "n": 200000,
+    "mode": "file",
+    "ingest_ns": 203178133,
+    "parse_ns": 357766083,
+    "encode_bytes": 6291748,
+    "raw_bytes": 10061664,
+    "bytes_per_event": 31.45874,
+    "compression_ratio": 1.5991842012744313,
+    "events_per_s": 984357.8983964775,
+    "decode_ns": 31759053,
+    "blocks": 196,
+    "segments": 1,
+    "queries": [
+     {
+      "name": "time_range_count",
+      "count": 79949,
+      "value": 0,
+      "p50_ns": 4786848,
+      "p95_ns": 4971284
+     },
+     {
+      "name": "text_timeout",
+      "count": 25050,
+      "value": 0,
+      "p50_ns": 11023025,
+      "p95_ns": 11786876
+     },
+     {
+      "name": "service_api",
+      "count": 90004,
+      "value": 0,
+      "p50_ns": 14266163,
+      "p95_ns": 14989522
+     },
+     {
+      "name": "p95_latency",
+      "count": 200000,
+      "value": 79,
+      "p50_ns": 17407027,
+      "p95_ns": 18133107
+     },
+     {
+      "name": "group_by_service",
+      "count": 200000,
+      "value": 4,
+      "p50_ns": 26361638,
+      "p95_ns": 26660945
+     }
+    ],
+    "agg_ns": 24621181
+   },
+   {
+    "n": 200000,
+    "mode": "file",
+    "ingest_ns": 209383743,
+    "parse_ns": 273891655,
+    "encode_bytes": 6291748,
+    "raw_bytes": 10061664,
+    "bytes_per_event": 31.45874,
+    "compression_ratio": 1.5991842012744313,
+    "events_per_s": 955183.9943944453,
+    "decode_ns": 33327385,
+    "blocks": 196,
+    "segments": 1,
+    "queries": [
+     {
+      "name": "time_range_count",
+      "count": 79949,
+      "value": 0,
+      "p50_ns": 4821250,
+      "p95_ns": 5110107
+     },
+     {
+      "name": "text_timeout",
+      "count": 25050,
+      "value": 0,
+      "p50_ns": 11069177,
+      "p95_ns": 12440114
+     },
+     {
+      "name": "service_api",
+      "count": 90004,
+      "value": 0,
+      "p50_ns": 14009916,
+      "p95_ns": 15077895
+     },
+     {
+      "name": "p95_latency",
+      "count": 200000,
+      "value": 79,
+      "p50_ns": 16051921,
+      "p95_ns": 18948829
+     },
+     {
+      "name": "group_by_service",
+      "count": 200000,
+      "value": 4,
+      "p50_ns": 24132518,
+      "p95_ns": 25696500
+     }
+    ],
+    "agg_ns": 23433339
+   },
+   {
+    "n": 200000,
+    "mode": "file",
+    "ingest_ns": 195890982,
+    "parse_ns": 242266288,
+    "encode_bytes": 6291748,
+    "raw_bytes": 10061664,
+    "bytes_per_event": 31.45874,
+    "compression_ratio": 1.5991842012744313,
+    "events_per_s": 1020976.0447267552,
+    "decode_ns": 32637097,
+    "blocks": 196,
+    "segments": 1,
+    "queries": [
+     {
+      "name": "time_range_count",
+      "count": 79949,
+      "value": 0,
+      "p50_ns": 4782888,
+      "p95_ns": 5407345
+     },
+     {
+      "name": "text_timeout",
+      "count": 25050,
+      "value": 0,
+      "p50_ns": 12490035,
+      "p95_ns": 14416357
+     },
+     {
+      "name": "service_api",
+      "count": 90004,
+      "value": 0,
+      "p50_ns": 13768590,
+      "p95_ns": 19378090
+     },
+     {
+      "name": "p95_latency",
+      "count": 200000,
+      "value": 79,
+      "p50_ns": 17993433,
+      "p95_ns": 27981071
+     },
+     {
+      "name": "group_by_service",
+      "count": 200000,
+      "value": 4,
+      "p50_ns": 29531143,
+      "p95_ns": 55626535
+     }
+    ],
+    "agg_ns": 27373415
+   }
+  ],
+  "python": [
+   {
+    "n": 200000,
+    "mode": "file",
+    "ingest_ns": 1793845559,
+    "parse_ns": 1051720670,
+    "encode_bytes": 6291748,
+    "raw_bytes": 10061664,
+    "bytes_per_event": 31.45874,
+    "compression_ratio": 1.5991842012744313,
+    "events_per_s": 111492.31827487552,
+    "decode_ns": 771016856,
+    "blocks": 196,
+    "segments": 1,
+    "queries": [
+     {
+      "name": "time_range_count",
+      "count": 79949,
+      "value": 0,
+      "p50_ns": 339842242,
+      "p95_ns": 457203803
+     },
+     {
+      "name": "text_timeout",
+      "count": 25050,
+      "value": 0,
+      "p50_ns": 797672882,
+      "p95_ns": 938473331
+     },
+     {
+      "name": "service_api",
+      "count": 90004,
+      "value": 0,
+      "p50_ns": 842768113,
+      "p95_ns": 939025038
+     },
+     {
+      "name": "p95_latency",
+      "count": 200000,
+      "value": 79,
+      "p50_ns": 938134395,
+      "p95_ns": 995878814
+     },
+     {
+      "name": "group_by_service",
+      "count": 200000,
+      "value": 4,
+      "p50_ns": 999064383,
+      "p95_ns": 2423844165
+     }
+    ],
+    "agg_ns": 1027720224
+   },
+   {
+    "n": 200000,
+    "mode": "file",
+    "ingest_ns": 1829331056,
+    "parse_ns": 1177635773,
+    "encode_bytes": 6291748,
+    "raw_bytes": 10061664,
+    "bytes_per_event": 31.45874,
+    "compression_ratio": 1.5991842012744313,
+    "events_per_s": 109329.58216831366,
+    "decode_ns": 798838412,
+    "blocks": 196,
+    "segments": 1,
+    "queries": [
+     {
+      "name": "time_range_count",
+      "count": 79949,
+      "value": 0,
+      "p50_ns": 344604065,
+      "p95_ns": 358590459
+     },
+     {
+      "name": "text_timeout",
+      "count": 25050,
+      "value": 0,
+      "p50_ns": 888054279,
+      "p95_ns": 972826156
+     },
+     {
+      "name": "service_api",
+      "count": 90004,
+      "value": 0,
+      "p50_ns": 849472345,
+      "p95_ns": 980604946
+     },
+     {
+      "name": "p95_latency",
+      "count": 200000,
+      "value": 79,
+      "p50_ns": 984287886,
+      "p95_ns": 1019723878
+     },
+     {
+      "name": "group_by_service",
+      "count": 200000,
+      "value": 4,
+      "p50_ns": 925516959,
+      "p95_ns": 975950893
+     }
+    ],
+    "agg_ns": 977781053
+   },
+   {
+    "n": 200000,
+    "mode": "file",
+    "ingest_ns": 1603650121,
+    "parse_ns": 1090580889,
+    "encode_bytes": 6291748,
+    "raw_bytes": 10061664,
+    "bytes_per_event": 31.45874,
+    "compression_ratio": 1.5991842012744313,
+    "events_per_s": 124715.4833719493,
+    "decode_ns": 752393313,
+    "blocks": 196,
+    "segments": 1,
+    "queries": [
+     {
+      "name": "time_range_count",
+      "count": 79949,
+      "value": 0,
+      "p50_ns": 316020870,
+      "p95_ns": 342627945
+     },
+     {
+      "name": "text_timeout",
+      "count": 25050,
+      "value": 0,
+      "p50_ns": 805586323,
+      "p95_ns": 854212760
+     },
+     {
+      "name": "service_api",
+      "count": 90004,
+      "value": 0,
+      "p50_ns": 877631189,
+      "p95_ns": 980156144
+     },
+     {
+      "name": "p95_latency",
+      "count": 200000,
+      "value": 79,
+      "p50_ns": 898060899,
+      "p95_ns": 955191803
+     },
+     {
+      "name": "group_by_service",
+      "count": 200000,
+      "value": 4,
+      "p50_ns": 953089888,
+      "p95_ns": 1072451527
+     }
+    ],
+    "agg_ns": 963034708
+   }
+  ],
+  "sqlite3": [
+   {
+    "n": 200000,
+    "mode": "sqlite3",
+    "ingest_ns": 395497879,
+    "parse_ns": 1162041961,
+    "encode_bytes": 0,
+    "raw_bytes": 0,
+    "bytes_per_event": 0.0,
+    "compression_ratio": 0.0,
+    "events_per_s": 505691.7132038526,
+    "decode_ns": 0,
+    "blocks": 0,
+    "segments": 0,
+    "queries": [
+     {
+      "name": "time_range_count",
+      "count": 79949,
+      "value": 0,
+      "p50_ns": 4260214,
+      "p95_ns": 4543832
+     },
+     {
+      "name": "text_timeout",
+      "count": 25050,
+      "value": 0,
+      "p50_ns": 32547394,
+      "p95_ns": 35362930
+     },
+     {
+      "name": "service_api",
+      "count": 90004,
+      "value": 0,
+      "p50_ns": 16790980,
+      "p95_ns": 24008454
+     },
+     {
+      "name": "p95_latency",
+      "count": 200000,
+      "value": 79,
+      "p50_ns": 211672213,
+      "p95_ns": 251855723
+     },
+     {
+      "name": "group_by_service",
+      "count": 200000,
+      "value": 4,
+      "p50_ns": 972243647,
+      "p95_ns": 1304724803
+     }
+    ],
+    "agg_ns": 858763269
+   },
+   {
+    "n": 200000,
+    "mode": "sqlite3",
+    "ingest_ns": 442134486,
+    "parse_ns": 1239500024,
+    "encode_bytes": 0,
+    "raw_bytes": 0,
+    "bytes_per_event": 0.0,
+    "compression_ratio": 0.0,
+    "events_per_s": 452351.0522995033,
+    "decode_ns": 0,
+    "blocks": 0,
+    "segments": 0,
+    "queries": [
+     {
+      "name": "time_range_count",
+      "count": 79949,
+      "value": 0,
+      "p50_ns": 4625284,
+      "p95_ns": 5085577
+     },
+     {
+      "name": "text_timeout",
+      "count": 25050,
+      "value": 0,
+      "p50_ns": 30253132,
+      "p95_ns": 30906340
+     },
+     {
+      "name": "service_api",
+      "count": 90004,
+      "value": 0,
+      "p50_ns": 15123576,
+      "p95_ns": 17639554
+     },
+     {
+      "name": "p95_latency",
+      "count": 200000,
+      "value": 79,
+      "p50_ns": 216178677,
+      "p95_ns": 279721694
+     },
+     {
+      "name": "group_by_service",
+      "count": 200000,
+      "value": 4,
+      "p50_ns": 898106955,
+      "p95_ns": 920287931
+     }
+    ],
+    "agg_ns": 870837054
+   },
+   {
+    "n": 200000,
+    "mode": "sqlite3",
+    "ingest_ns": 513555380,
+    "parse_ns": 1311036069,
+    "encode_bytes": 0,
+    "raw_bytes": 0,
+    "bytes_per_event": 0.0,
+    "compression_ratio": 0.0,
+    "events_per_s": 389441.93321468076,
+    "decode_ns": 0,
+    "blocks": 0,
+    "segments": 0,
+    "queries": [
+     {
+      "name": "time_range_count",
+      "count": 79949,
+      "value": 0,
+      "p50_ns": 4213664,
+      "p95_ns": 4358118
+     },
+     {
+      "name": "text_timeout",
+      "count": 25050,
+      "value": 0,
+      "p50_ns": 29905403,
+      "p95_ns": 32335709
+     },
+     {
+      "name": "service_api",
+      "count": 90004,
+      "value": 0,
+      "p50_ns": 15669341,
+      "p95_ns": 16199856
+     },
+     {
+      "name": "p95_latency",
+      "count": 200000,
+      "value": 79,
+      "p50_ns": 232496637,
+      "p95_ns": 258666309
+     },
+     {
+      "name": "group_by_service",
+      "count": 200000,
+      "value": 4,
+      "p50_ns": 865036056,
+      "p95_ns": 1044954110
+     }
+    ],
+    "agg_ns": 863557086
+   }
+  ]
+ }
+}

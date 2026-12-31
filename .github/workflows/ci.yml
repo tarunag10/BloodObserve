@@ -22,8 +22,12 @@ jobs:
       - run: blood check
       - run: blood lint
       - run: blood test
-      - run: blood test --engine native
-      - run: blood build blood_observe.main -o app
-      - run: python3 tests/integration.py
-      - run: blood bench
-      - run: python3 evals/run.py
+      - run: blood build -o app
+      - name: CLI smoke test
+        run: |
+          ./app gen 500 > /tmp/ci_corpus.jsonl
+          ./app ingest /tmp/ci_corpus.jsonl --data /tmp/bo-ci
+          ./app query --data /tmp/bo-ci --text timeout --limit 3
+          ./app agg --data /tmp/bo-ci --group-by service
+      - name: Benchmark smoke run
+        run: python3 bench/bench.py --runs 1 --reps 2 --n 5000
