@@ -1,0 +1,375 @@
+namespace blood_observe
+
+/// Inline dark dashboard for BloodObserve: stat cards, a canvas histogram of events per minute
+/// with an exact p95 overlay, a per-service table and a filterable live log table. Plain CSS/JS,
+/// no CDN, no build step; every server value is inserted with textContent (no HTML injection).
+pub const INDEX_HTML: str = r###"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BloodObserve — columnar log store</title>
+<style>
+  :root { --bg:#0b0d10; --panel:#14171c; --panel2:#1b1f27; --line:#272d38; --text:#e8ecf2; --muted:#8b95a5; --accent:#e05252; --accent2:#ff7a59; --ok:#4cc38a; --warn:#ffd166; --bar:#e05252; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { position: sticky; top: 0; z-index: 5; background: rgba(11,13,16,.95); border-bottom: 1px solid var(--line); backdrop-filter: blur(6px); }
+  .wrap { max-width: 1180px; margin: 0 auto; padding: 0 18px; }
+  .head { display: flex; align-items: center; gap: 12px; padding: 12px 0; flex-wrap: wrap; }
+  .logo { font-weight: 700; font-size: 18px; letter-spacing: .2px; }
+  .logo span { color: var(--accent); }
+  .tag { color: var(--muted); font-size: 12px; }
+  .head .spacer { flex: 1; }
+  .chip { font-size: 12px; color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: 4px 10px; display: inline-flex; align-items: center; gap: 6px; }
+  .chip b { color: var(--text); font-variant-numeric: tabular-nums; }
+  main { padding: 20px 0 56px; display: grid; gap: 16px; }
+  button { font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: 9px; padding: 8px 12px; cursor: pointer; font-weight: 500; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  button.primary:hover { background: var(--accent2); border-color: var(--accent2); }
+  button:disabled { opacity: .55; cursor: progress; }
+  input, select { font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: 9px; padding: 8px 10px; }
+  input:focus, select:focus { outline: 2px solid rgba(224,82,82,.4); border-color: var(--accent); }
+  .cards { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; }
+  @media (max-width: 900px) { .cards { grid-template-columns: repeat(2, 1fr); } }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
+  .card .label { font-size: 11px; text-transform: uppercase; letter-spacing: .7px; color: var(--muted); }
+  .card .value { font-size: 24px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
+  .card .sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+  .card.bad .value { color: var(--accent); }
+  .card.good .value { color: var(--ok); }
+  .grid2 { display: grid; grid-template-columns: 1.25fr 1fr; gap: 14px; }
+  @media (max-width: 900px) { .grid2 { grid-template-columns: 1fr; } }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; min-width: 0; }
+  .panel h2 { margin: 0 0 4px; font-size: 12px; text-transform: uppercase; letter-spacing: .7px; color: var(--muted); font-weight: 600; }
+  .panel .meta { font-size: 12px; color: var(--muted); margin-bottom: 8px; min-height: 16px; }
+  canvas { width: 100%; height: 230px; display: block; border-radius: 8px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th { text-align: left; color: var(--muted); font-weight: 600; font-size: 11.5px; text-transform: uppercase; letter-spacing: .5px; padding: 6px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  td { padding: 6px 8px; border-bottom: 1px solid #1d222b; vertical-align: top; }
+  td.num { font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+  tr:hover td { background: #171b22; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  .lvl { display: inline-block; font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .4px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--line); }
+  .lvl.trace, .lvl.debug { color: #8b95a5; }
+  .lvl.info { color: #6ea8fe; border-color: #2b4b7a; }
+  .lvl.warn { color: var(--warn); border-color: #5c4b1c; }
+  .lvl.error { color: var(--accent2); border-color: #6b3424; }
+  .lvl.fatal { color: #fff; background: var(--accent); border-color: var(--accent); }
+  .filters { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
+  .filters input[type=text] { flex: 1; min-width: 180px; }
+  .scroll { max-height: 430px; overflow: auto; }
+  .empty { color: var(--muted); padding: 18px 6px; text-align: center; }
+  .msg { color: #cfd6e1; word-break: break-word; }
+  .err { color: #ff8a8a; }
+  footer { color: var(--muted); font-size: 12px; border-top: 1px solid var(--line); padding: 14px 0 24px; }
+  label.toggle { display: inline-flex; gap: 6px; align-items: center; font-size: 12.5px; color: var(--muted); cursor: pointer; }
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap head">
+    <div class="logo">Blood<span>Observe</span></div>
+    <div class="tag">columnar logs + metrics, native Blood</div>
+    <div class="spacer"></div>
+    <span class="chip">data through <b id="h-last">–</b></span>
+    <span class="chip">uptime <b id="h-uptime">–</b></span>
+    <span class="chip">ratio <b id="h-ratio">–</b></span>
+    <label class="toggle"><input type="checkbox" id="auto" checked> auto-refresh 5s</label>
+    <button class="primary" id="demo">load demo data (5k)</button>
+  </div>
+</header>
+<div class="wrap">
+<main>
+  <section class="cards">
+    <div class="card" id="card-events"><div class="label">events</div><div class="value" id="c-events">–</div><div class="sub" id="c-events-sub">–</div></div>
+    <div class="card"><div class="label">events / s</div><div class="value" id="c-eps">–</div><div class="sub">since server start</div></div>
+    <div class="card" id="card-p95"><div class="label">p95 latency</div><div class="value" id="c-p95">–</div><div class="sub" id="c-p95-sub">exact, all events</div></div>
+    <div class="card" id="card-err"><div class="label">error rate</div><div class="value" id="c-err">–</div><div class="sub" id="c-err-sub">level ≥ error</div></div>
+    <div class="card"><div class="label">bytes on disk</div><div class="value" id="c-bytes">–</div><div class="sub" id="c-bytes-sub">–</div></div>
+  </section>
+
+  <section class="grid2">
+    <div class="panel">
+      <h2>events per minute</h2>
+      <div class="meta" id="hist-meta">loading…</div>
+      <canvas id="hist"></canvas>
+    </div>
+    <div class="panel">
+      <h2>per-service latency</h2>
+      <div class="meta" id="svc-meta">loading…</div>
+      <div class="scroll" style="max-height:230px">
+        <table>
+          <thead><tr><th>service</th><th style="text-align:right">count</th><th style="text-align:right">avg</th><th style="text-align:right">p50</th><th style="text-align:right">p95</th><th style="text-align:right">p99</th></tr></thead>
+          <tbody id="svc-body"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>logs</h2>
+    <form class="filters" id="filter-form">
+      <input type="text" id="f-text" placeholder="text terms (all must match, e.g. timeout db)" autocomplete="off">
+      <select id="f-service">
+        <option value="">all services</option>
+        <option value="api">api</option>
+        <option value="auth">auth</option>
+        <option value="billing">billing</option>
+        <option value="worker">worker</option>
+      </select>
+      <select id="f-level">
+        <option value="">all levels</option>
+        <option value="warn">≥ warn</option>
+        <option value="error">≥ error</option>
+        <option value="fatal">≥ fatal</option>
+      </select>
+      <select id="f-limit">
+        <option value="25">limit 25</option>
+        <option value="50" selected>limit 50</option>
+        <option value="100">limit 100</option>
+        <option value="250">limit 250</option>
+      </select>
+      <button class="primary" type="submit">query</button>
+      <button type="button" id="reset">reset</button>
+    </form>
+    <div class="meta" id="log-meta">loading…</div>
+    <div class="scroll">
+      <table>
+        <thead><tr><th>time</th><th>level</th><th>service</th><th style="text-align:right">ms</th><th style="text-align:right">status</th><th>message</th></tr></thead>
+        <tbody id="log-body"></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+<footer>BloodObserve 0.2.0 — columnar blocks with delta-of-delta timestamps, ZigZag varints, dictionary encoding and a term inverted index. Everything is served by one native Blood binary.</footer>
+</div>
+<script>
+const $ = (id) => document.getElementById(id);
+const state = { timer: null, busy: false };
+const LEVELS = { 0:'trace', 1:'debug', 2:'info', 3:'warn', 4:'error', 5:'fatal' };
+const MIN_LEVEL = { '':'', warn: 3, error: 4, fatal: 5 };
+
+function fmtInt(n) { return (n === undefined || n === null || isNaN(n)) ? '–' : Number(n).toLocaleString('en-US'); }
+function fmtBytes(b) {
+  if (b === undefined || b === null || isNaN(b)) return '–';
+  if (b < 1024) return b + ' B';
+  if (b < 1048576) return (b / 1024).toFixed(1) + ' KB';
+  if (b < 1073741824) return (b / 1048576).toFixed(2) + ' MB';
+  return (b / 1073741824).toFixed(2) + ' GB';
+}
+function fmtClock(ms) { if (!ms) return '–'; const d = new Date(ms); return d.toTimeString().slice(0, 8); }
+function fmtUptime(ms) {
+  if (!ms) return '–'; const s = Math.floor(ms / 1000);
+  if (s < 60) return s + 's'; if (s < 3600) return Math.floor(s / 60) + 'm ' + (s % 60) + 's';
+  return Math.floor(s / 3600) + 'h ' + Math.floor((s % 3600) / 60) + 'm';
+}
+async function post(path, body) {
+  const res = await fetch(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const txt = await res.text();
+  let data = null; try { data = txt ? JSON.parse(txt) : null; } catch (e) { data = null; }
+  return { ok: res.ok, status: res.status, data, txt };
+}
+async function get(path) {
+  const res = await fetch(path);
+  const txt = await res.text();
+  let data = null; try { data = txt ? JSON.parse(txt) : null; } catch (e) { data = null; }
+  return { ok: res.ok, status: res.status, data, txt };
+}
+
+function drawHist(buckets) {
+  const c = $('hist');
+  const dpr = window.devicePixelRatio || 1;
+  const w = c.clientWidth || 600, h = c.clientHeight || 230;
+  c.width = Math.round(w * dpr); c.height = Math.round(h * dpr);
+  const ctx = c.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  ctx.fillStyle = '#0e1116'; ctx.fillRect(0, 0, w, h);
+  if (!buckets || buckets.length === 0) {
+    ctx.fillStyle = '#5c6675'; ctx.font = '12px system-ui';
+    ctx.fillText('no events in range', 14, h / 2);
+    return;
+  }
+  const padL = 46, padR = 10, padT = 14, padB = 26;
+  const plotW = w - padL - padR, plotH = h - padT - padB;
+  let max = 1, maxP95 = 1;
+  for (const b of buckets) { if (b.count > max) max = b.count; if (b.p95_ms > maxP95) maxP95 = b.p95_ms; }
+  ctx.font = '10px system-ui'; ctx.textAlign = 'left';
+  ctx.strokeStyle = '#1c222c'; ctx.fillStyle = '#7b8697'; ctx.lineWidth = 1;
+  for (let g = 0; g <= 4; g++) {
+    const y = padT + plotH * (g / 4);
+    ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(w - padR, y); ctx.stroke();
+    const v = Math.round(max * (1 - g / 4));
+    ctx.fillText(String(v), 6, y + 3);
+  }
+  const n = buckets.length, bw = plotW / n;
+  const barW = Math.max(1, bw - (bw > 5 ? 2 : 0.5));
+  for (let i = 0; i < n; i++) {
+    const b = buckets[i];
+    const bh = plotH * (b.count / max);
+    ctx.fillStyle = b.count === 0 ? '#1a2029' : '#e05252';
+    ctx.fillRect(padL + i * bw + 0.5, padT + plotH - bh, barW, bh);
+  }
+  // exact p95 latency overlay (scaled to its own max)
+  ctx.beginPath(); ctx.strokeStyle = '#ffd166'; ctx.lineWidth = 1.5;
+  for (let i = 0; i < n; i++) {
+    const b = buckets[i];
+    const x = padL + i * bw + bw / 2;
+    const y = padT + plotH - plotH * 0.92 * (b.p95_ms / maxP95);
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+  ctx.fillStyle = '#7b8697'; ctx.font = '10px system-ui';
+  const label = (ms) => { const d = new Date(ms); return d.toTimeString().slice(0, 5); };
+  const picks = [[0, 'left'], [Math.floor((n - 1) / 2), 'center'], [n - 1, 'right']];
+  for (const [i, align] of picks) {
+    ctx.textAlign = align;
+    ctx.fillText(label(buckets[i].start_ms), padL + i * bw + bw / 2, h - 8);
+  }
+  ctx.textAlign = 'left';
+}
+
+async function loadStats() {
+  const r = await get('/api/stats');
+  if (!r.ok || !r.data) return;
+  const s = r.data;
+  $('c-events').textContent = fmtInt(s.events);
+  $('c-events-sub').textContent = fmtInt(s.segments) + ' segments · ' + fmtInt(s.blocks) + ' blocks · ' + fmtInt(s.terms) + ' terms';
+  $('c-eps').textContent = fmtInt(Math.round(s.events_per_s || 0));
+  $('c-p95').textContent = fmtInt(s.p95_ms) + ' ms';
+  $('c-p95-sub').textContent = 'p50 ' + fmtInt(s.p50_ms) + ' · p99 ' + fmtInt(s.p99_ms);
+  const errPct = s.events > 0 ? (100 * s.error_events / s.events) : 0;
+  $('c-err').textContent = errPct.toFixed(2) + ' %';
+  $('c-err-sub').textContent = fmtInt(s.error_events) + ' error/fatal events';
+  $('c-err').style.color = errPct > 5 ? 'var(--accent)' : (s.error_events > 0 ? 'var(--warn)' : 'var(--ok)');
+  $('c-bytes').textContent = fmtBytes(s.encoded_bytes);
+  $('c-bytes-sub').textContent = 'raw ' + fmtBytes(s.raw_bytes) + ' · ' + (s.compression_ratio || 0).toFixed(2) + '× compressed';
+  $('h-last').textContent = fmtClock(s.last_event_ms);
+  $('h-uptime').textContent = fmtUptime(s.uptime_ms);
+  $('h-ratio').textContent = (s.compression_ratio || 0).toFixed(2) + '×';
+}
+
+async function loadHist() {
+  const r = await post('/api/histogram', { bucket_ms: 60000, limit: 1 });
+  if (!r.ok || !r.data) { $('hist-meta').textContent = 'histogram failed'; return; }
+  drawHist(r.data.buckets || []);
+  let total = 0, peak = 0, peakAt = 0;
+  for (const b of r.data.buckets || []) { total += b.count; if (b.count > peak) { peak = b.count; peakAt = b.start_ms; } }
+  $('hist-meta').textContent = fmtInt(total) + ' events · ' + (r.data.buckets || []).length + ' minutes · peak ' + fmtInt(peak) + (peakAt ? ' at ' + fmtClock(peakAt) : '') + ' · bars = count, line = p95 · ' + (r.data.ms || 0).toFixed(2) + ' ms';
+}
+
+async function loadAgg() {
+  const r = await post('/api/agg', { group_by: 'service', limit: 1 });
+  if (!r.ok || !r.data) { $('svc-meta').textContent = 'agg failed'; return; }
+  const body = $('svc-body'); body.innerHTML = '';
+  const groups = r.data.groups || [];
+  if (groups.length === 0) {
+    const tr = document.createElement('tr'); const td = document.createElement('td');
+    td.colSpan = 6; td.className = 'empty'; td.textContent = 'no services with events';
+    tr.appendChild(td); body.appendChild(tr);
+  }
+  for (const g of groups) {
+    const tr = document.createElement('tr');
+    const cells = [g.key, fmtInt(g.count), (g.avg_ms || 0).toFixed(1), fmtInt(g.p50_ms), fmtInt(g.p95_ms), fmtInt(g.p99_ms)];
+    cells.forEach((v, i) => { const td = document.createElement('td'); td.textContent = v; if (i > 0) td.className = 'num'; tr.appendChild(td); });
+    body.appendChild(tr);
+  }
+  $('svc-meta').textContent = groups.length + ' services · exact p50/p95/p99 from sorted latencies · ' + (r.data.ms || 0).toFixed(2) + ' ms';
+}
+
+async function loadLogs() {
+  const text = $('f-text').value.trim();
+  const svc = $('f-service').value;
+  const lvl = $('f-level').value;
+  const body = { limit: Number($('f-limit').value), text: text };
+  if (svc) body.services = [svc];
+  if (lvl) { body.levels_min = MIN_LEVEL[lvl]; body.levels_max = 5; }
+  const r = await post('/api/query', body);
+  const tbody = $('log-body'); tbody.innerHTML = '';
+  if (!r.ok || !r.data) {
+    $('log-meta').textContent = 'query failed: ' + r.txt;
+    $('log-meta').className = 'meta err';
+    return;
+  }
+  $('log-meta').className = 'meta';
+  $('log-meta').textContent = fmtInt(r.data.count) + ' matched, showing ' + (r.data.rows || []).length + ' · ' + (r.data.ms || 0).toFixed(2) + ' ms';
+  if ((r.data.rows || []).length === 0) {
+    const tr = document.createElement('tr'); const td = document.createElement('td');
+    td.colSpan = 6; td.className = 'empty'; td.textContent = 'no events match the filter';
+    tr.appendChild(td); tbody.appendChild(tr);
+    return;
+  }
+  for (const row of r.data.rows) {
+    const tr = document.createElement('tr');
+    const td1 = document.createElement('td'); td1.className = 'mono'; td1.textContent = fmtClock(row.ts_ms);
+    const td2 = document.createElement('td'); const sp = document.createElement('span');
+    sp.className = 'lvl ' + row.level; sp.textContent = row.level; td2.appendChild(sp);
+    const td3 = document.createElement('td'); td3.textContent = row.service;
+    const td4 = document.createElement('td'); td4.className = 'num'; td4.textContent = fmtInt(row.latency_ms);
+    const td5 = document.createElement('td'); td5.className = 'num'; td5.textContent = row.status ? String(row.status) : '–';
+    const td6 = document.createElement('td'); td6.className = 'msg'; td6.textContent = row.message + (row.attrs ? '  [' + row.attrs + ']' : '');
+    for (const td of [td1, td2, td3, td4, td5, td6]) tr.appendChild(td);
+    tbody.appendChild(tr);
+  }
+}
+
+async function refreshAll() {
+  if (state.busy) return;
+  state.busy = true;
+  try {
+    await loadStats();
+    await loadAgg();
+    await loadHist();
+    await loadLogs();
+  } finally { state.busy = false; }
+}
+
+function demoEvents(n) {
+  const tpls = ['request completed', 'db connection timeout after retry', 'cache miss', 'auth token expired',
+    'payment charge failed', 'worker job finished', 'upstream timeout waiting for response', 'session refreshed',
+    'order placed', 'rate limit applied', 'health check ok', 'inventory reserved', 'email queued',
+    'write timeout on replica', 'user signed in', 'cache warmed', 'retry scheduled', 'invoice generated',
+    'webhook delivered', 'token validated', 'search completed', 'batch flushed', 'shard rebalanced', 'queue drained'];
+  const names = ['trace', 'debug', 'info', 'warn', 'error', 'fatal'];
+  const out = [];
+  let ts = Date.now() - n * 3;
+  for (let i = 0; i < n; i++) {
+    ts += 2 + Math.floor(Math.random() * 5);
+    const lv = Math.random() < 0.01 ? 0 : Math.random() < 0.15 ? 1 : Math.random() < 0.85 ? 2 : Math.random() < 0.9 ? 3 : Math.random() < 0.96 ? 4 : 5;
+    const sv = Math.random();
+    const svc = sv < 0.45 ? 'api' : sv < 0.65 ? 'auth' : sv < 0.8 ? 'billing' : 'worker';
+    const t = tpls[Math.floor(Math.random() * tpls.length)];
+    const msg = Math.random() < 0.5 ? t : t + ' id=' + Math.floor(Math.random() * 997);
+    const lat = Math.random() < 0.03 ? 400 + Math.floor(Math.random() * 4600) : 1 + Math.floor(Math.random() * 80);
+    const st = Math.random() < 0.88 ? 200 : Math.random() < 0.5 ? 201 : Math.random() < 0.5 ? 404 : 500;
+    out.push({ ts_ms: ts, level: names[lv], service: svc, message: msg, latency_ms: lat, status: st,
+      attrs: Math.random() < 0.5 ? '' : (Math.random() < 0.5 ? 'region=eu-west-1' : 'region=us-east-1') });
+  }
+  return out;
+}
+
+$('demo').addEventListener('click', async () => {
+  const btn = $('demo'); btn.disabled = true; btn.textContent = 'ingesting…';
+  try {
+    const r = await post('/api/ingest', demoEvents(5000));
+    if (!r.ok) $('log-meta').textContent = 'demo ingest failed: ' + r.txt;
+    await refreshAll();
+  } finally { btn.disabled = false; btn.textContent = 'load demo data (5k)'; }
+});
+$('filter-form').addEventListener('submit', (e) => { e.preventDefault(); loadLogs(); });
+$('reset').addEventListener('click', () => {
+  $('f-text').value = ''; $('f-service').value = ''; $('f-level').value = ''; $('f-limit').value = '50';
+  loadLogs();
+});
+$('auto').addEventListener('change', () => {
+  if ($('auto').checked) { if (!state.timer) state.timer = setInterval(refreshAll, 5000); }
+  else if (state.timer) { clearInterval(state.timer); state.timer = null; }
+});
+window.addEventListener('resize', () => { post('/api/histogram', { bucket_ms: 60000, limit: 1 }).then((r) => { if (r.ok && r.data) drawHist(r.data.buckets || []); }); });
+state.timer = setInterval(refreshAll, 5000);
+refreshAll();
+</script>
+</body>
+</html>
+"###

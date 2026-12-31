@@ -12,6 +12,8 @@ pub struct Store {
     pub blocks: u64,
     pub encoded_bytes: u64,
     pub raw_bytes: u64,
+    /// Server start timestamp (ns) for uptime/events-per-s; 0 for CLI stores.
+    pub started_ns: u64,
 }
 
 pub fn Store.new() -> Store {
@@ -24,6 +26,7 @@ pub fn Store.new() -> Store {
         blocks: 0u64,
         encoded_bytes: 0u64,
         raw_bytes: 0u64,
+        started_ns: 0u64,
     }
 }
 

@@ -1,7 +1,616 @@
 namespace blood_observe
 
+const DEFAULT_DATA: str = "data"
+const DEFAULT_PORT: str = "8121"
+const VERSION: str = "0.2.0"
+
+priv fn usage() -> str {
+    "usage: bloodobserve <command> [args]\n\ncommands:\n  ingest <events.jsonl> --data DIR\n  query --data DIR [--from-ms N] [--to-ms N] [--service S]... [--min-level LEVEL] [--text \"a b\"] [--min-latency N] [--limit 50] [--json]\n  agg --data DIR [--group-by service|level|minute] [--range-ms N] [--min-level LEVEL] [--text \"a b\"] [--json]\n  bench [n] [--file corpus.jsonl] [--reps 7]\n  gen [n]\n  serve [--port 8121] [--data DIR]\n  help\n\nevents jsonl line: {\"ts_ms\":..,\"level\":\"info\",\"service\":\"api\",\"message\":\"..\",\"latency_ms\":12,\"status\":200,\"attrs\":\"\"}\nlevels: trace=0 debug=1 info=2 warn=3 error=4 fatal=5\n"
+}
+
+priv fn flag_value(args: Vec<str>, flag: str, fallback: str) -> str {
+    for i in 0..args.len() {
+        if args[i] == flag && i + 1u64 < args.len() {
+            return args[i + 1u64].clone()
+        }
+    }
+    fallback.clone()
+}
+
+priv fn flag_values(args: Vec<str>, flag: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for i in 0..args.len() {
+        if args[i] == flag && i + 1u64 < args.len() {
+            out.push(args[i + 1u64].clone())
+        }
+    }
+    out
+}
+
+priv fn has_flag(args: Vec<str>, flag: str) -> bool {
+    for a in args { if std.text.cmp(a, flag) == .Equal { return true } }
+    false
+}
+
+priv fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    std.num.parse_u64(s) catch { _ => fallback }
+}
+
+priv fn read_text_soft(path: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => ""
+    }
+}
+
+priv fn ends_with(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() { return false }
+    let start: u64 = s.len() - suffix.len()
+    let sb: [u8] = s
+    let fb: [u8] = suffix
+    for i in 0..suffix.len() {
+        if sb[start + i] != fb[i] { return false }
+    }
+    true
+}
+
+priv fn parse_seg_id(name: str) -> Option<u64> {
+    if name.len() < 9u64 { return .None }
+    if !name.starts_with("seg-") { return .None }
+    if !ends_with(name, ".bos") { return .None }
+    let raw: [u8] = name
+    let digits: [u8] = raw[4u64..name.len() - 4u64]
+    let s: str = std.text.from_utf8_lossy(digits)
+    let v: u64 = std.num.parse_u64(s) catch { _ => return .None }
+    .Some(v)
+}
+
+/// Loads every `seg-<id>.bos` under `dir` in ascending id order. A missing directory is an
+/// empty store.
+pub fn load_store(dir: str) -> Store needs { std.sys.Fs } {
+    let st: Store = Store.new()
+    if dir.len() == 0u64 { return st }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir.clone())?
+    } catch {
+        _ => return st
+    }
+    let ids: Vec<u64> = Vec.new<u64>()
+    for e in entries {
+        match parse_seg_id(e.name.clone()) {
+            .Some(id) => ids.push(id),
+            .None => ()
+        }
+    }
+    ids.sort_unstable()
+    for id in ids {
+        let path: str = std.path.join(dir.clone(), "seg-${id}.bos")
+        let raw: Vec<u8> = try {
+            std.sys.Fs.read(path)?
+        } catch {
+            _ => continue
+        }
+        if raw.len() == 0u64 { continue }
+        let _ok: bool = Store.load_segment(mut st, id, move raw)
+    }
+    st
+}
+
+/// Writes a sealed segment atomically as `dir/seg-<id>.bos`. Empty `dir` keeps it in memory only.
+pub fn write_segment(dir: str, seg: Segment) -> bool needs { std.sys.Fs } {
+    if dir.len() == 0u64 { return true }
+    std.sys.Fs.make_dir_all(dir.clone()) ?? ()
+    let path: str = std.path.join(dir.clone(), "seg-${seg.id}.bos")
+    try {
+        std.sys.Fs.write_atomic(path, seg.bytes.view_of())?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+priv fn remove_segment_file(dir: str, id: u64) needs { std.sys.Fs } {
+    let path: str = std.path.join(dir.clone(), "seg-${id}.bos")
+    let _ = try { std.sys.Fs.remove(path)? } catch { _ => () }
+}
+
+@derive(std.Json)
+pub struct EventIn {
+    pub ts_ms: Option<u64>,
+    pub level: Option<str>,
+    pub service: Option<str>,
+    pub message: Option<str>,
+    pub latency_ms: Option<u32>,
+    pub status: Option<u16>,
+    pub attrs: Option<str>,
+}
+
+/// Converts a wire event (`ts_ms`) into an engine event (`ts_ns`). Missing fields default to
+/// ts 0, level info, empty strings, latency 0, status 0.
+pub fn event_from_in(ei: EventIn) -> Event {
+    let ts_ms: u64 = ei.ts_ms ?? 0u64
+    let lvl_s: str = ei.level ?? "info"
+    let lvl: u8 = level_from_str(lvl_s.clone()) ?? LEVEL_INFO
+    Event {
+        ts_ns: ms_to_ns(ts_ms),
+        level: lvl,
+        service: (ei.service ?? "").clone(),
+        message: (ei.message ?? "").clone(),
+        latency_ms: ei.latency_ms ?? 0u32,
+        status: ei.status ?? 0u16,
+        attrs: (ei.attrs ?? "").clone(),
+    }
+}
+
+@derive(std.Json)
+struct RowJson {
+    ts_ms: u64,
+    level: str,
+    service: str,
+    message: str,
+    latency_ms: u32,
+    status: u16,
+    attrs: str,
+}
+
+fn row_json(e: Event) -> RowJson {
+    RowJson {
+        ts_ms: ns_to_ms(e.ts_ns),
+        level: level_name(e.level).clone(),
+        service: e.service.clone(),
+        message: e.message.clone(),
+        latency_ms: e.latency_ms,
+        status: e.status,
+        attrs: e.attrs.clone(),
+    }
+}
+
+@derive(std.Json)
+struct QueryJson {
+    count: u64,
+    ms: f64,
+    rows: Vec<RowJson>,
+}
+
+priv fn parse_level(s: str) -> u8 {
+    match level_from_str(s.clone()) {
+        .Some(v) => v,
+        .None => {
+            let n: u64 = parse_u64_or(s.clone(), 2u64)
+            if n > 5u64 { 5u8 } else { n.to_u8() }
+        }
+    }
+}
+
+/// Builds the query struct from CLI flags shared by `query` and `agg`.
+pub fn query_from_args(args: Vec<str>) -> Query {
+    let q: Query = Query.all()
+    q.from_ms = parse_u64_or(flag_value(args.clone(), "--from-ms", ""), 0u64)
+    q.to_ms = parse_u64_or(flag_value(args.clone(), "--to-ms", ""), 0u64)
+    q.services = flag_values(args.clone(), "--service")
+    let minl: str = flag_value(args.clone(), "--min-level", "")
+    if minl.len() > 0u64 {
+        q.levels_min = parse_level(minl.clone())
+        q.levels_max = LEVEL_MAX
+    }
+    let maxl: str = flag_value(args.clone(), "--max-level", "")
+    if maxl.len() > 0u64 { q.levels_max = parse_level(maxl.clone()) }
+    q.text = flag_value(args.clone(), "--text", "").clone()
+    q.min_latency = parse_u64_or(flag_value(args.clone(), "--min-latency", ""), 0u64).to_u32()
+    q.limit = parse_u64_or(flag_value(args.clone(), "--limit", ""), 50u64)
+    q
+}
+
+/// Newest event timestamp in the store (ns); 0 when empty.
+pub fn newest_ts_ns(s: Store) -> u64 {
+    let m: u64 = 0u64
+    for i in 0..s.segs.len() {
+        if s.segs[i].events > 0u64 && s.segs[i].max_ts > m { m = s.segs[i].max_ts }
+    }
+    for e in s.pending { if e.ts_ns > m { m = e.ts_ns } }
+    m
+}
+
+priv fn cmd_ingest(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    if args.len() < 2u64 {
+        std.sys.Stdio.eprintln(usage())
+        return 2u8
+    }
+    let path: str = args[1u64].clone()
+    let data_dir: str = flag_value(args.clone(), "--data", DEFAULT_DATA)
+    let text: str = read_text_soft(path.clone())
+    if text.len() == 0u64 {
+        std.sys.Stdio.eprintln("bloodobserve: cannot read ${path} (or it is empty)")
+        return 1u8
+    }
+    let t0: u64 = std.perf.now_ns()
+    let st: Store = load_store(data_dir.clone())
+    let accepted: u64 = 0
+    let skipped: u64 = 0
+    let written: u64 = 0
+    for line in text.lines() {
+        let t: str = line.trim()
+        if t.len() == 0u64 { continue }
+        let dec: Option<EventIn> = try { .Some(std.json.decode<EventIn>(t.clone())?) } catch { _ => .None }
+        match dec {
+            .Some(ei) => {
+                Store.add(mut st, event_from_in(ei))
+                accepted += 1u64
+                if accepted % MAX_BATCH_EVENTS == 0u64 {
+                    match st.seal() {
+                        .Some(seg) => {
+                            let _ok: bool = write_segment(data_dir.clone(), seg)
+                            written += 1u64
+                        }
+                        .None => ()
+                    }
+                }
+            }
+            .None => skipped += 1u64
+        }
+    }
+    match st.seal() {
+        .Some(seg) => {
+            let _ok: bool = write_segment(data_dir.clone(), seg)
+            written += 1u64
+        }
+        .None => ()
+    }
+    let ms: f64 = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+    std.sys.Stdio.write_out("ingested ${accepted} events (${skipped} skipped lines) from ${path} in ${ms} ms; segments written: ${written}; total events: ${st.events}; encoded bytes: ${st.encoded_bytes}\n") ?? ()
+    0u8
+}
+
+priv fn cmd_query(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    let data_dir: str = flag_value(args.clone(), "--data", DEFAULT_DATA)
+    let st: Store = load_store(data_dir.clone())
+    let q: Query = query_from_args(args.clone())
+    let t0: u64 = std.perf.now_ns()
+    let res: QueryResult = st.query(q.clone())
+    let ms: f64 = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+    if has_flag(args.clone(), "--json") {
+        let rows: Vec<RowJson> = Vec.with_capacity<RowJson>(res.rows.len())
+        for e in res.rows { rows.push(row_json(e)) }
+        std.sys.Stdio.write_out("${std.json.encode(QueryJson { count: res.count, ms, rows })}\n") ?? ()
+        return 0u8
+    }
+    std.sys.Stdio.write_out("matched ${res.count} events, showing ${res.rows.len()}, in ${ms} ms\n") ?? ()
+    std.sys.Stdio.write_out("ts_ms | level | service | latency_ms | status | message\n") ?? ()
+    for e in res.rows {
+        let msg: str = truncate_utf8(e.message, 96u64)
+        std.sys.Stdio.write_out("${ns_to_ms(e.ts_ns)} | ${level_name(e.level)} | ${e.service} | ${e.latency_ms} | ${e.status} | ${msg}\n") ?? ()
+    }
+    0u8
+}
+
+@derive(std.Json)
+struct GroupJson {
+    key: str,
+    count: u64,
+    avg_ms: f64,
+    p50_ms: u32,
+    p95_ms: u32,
+    p99_ms: u32,
+}
+
+@derive(std.Json)
+struct GroupsJson {
+    groups: Vec<GroupJson>,
+}
+
+fn group_json(g: Group) -> GroupJson {
+    GroupJson {
+        key: g.key.clone(),
+        count: g.agg.count,
+        avg_ms: g.agg.avg_ms,
+        p50_ms: g.agg.p50_ms,
+        p95_ms: g.agg.p95_ms,
+        p99_ms: g.agg.p99_ms,
+    }
+}
+
+priv fn cmd_agg(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    let data_dir: str = flag_value(args.clone(), "--data", DEFAULT_DATA)
+    let st: Store = load_store(data_dir.clone())
+    let mode_s: str = flag_value(args.clone(), "--group-by", "service")
+    let mode: u8 = if mode_s == "level" { 2u8 } else if mode_s == "minute" || mode_s == "min" { 3u8 } else { 1u8 }
+    let q: Query = query_from_args(args.clone())
+    let range_ms: u64 = parse_u64_or(flag_value(args.clone(), "--range-ms", ""), 0u64)
+    if range_ms > 0u64 {
+        let newest: u64 = ns_to_ms(newest_ts_ns(st))
+        q.from_ms = if newest > range_ms { newest - range_ms } else { 0u64 }
+        q.to_ms = 0u64
+    }
+    let t0: u64 = std.perf.now_ns()
+    let gs: Vec<Group> = st.group_by(q.clone(), mode)
+    let ms: f64 = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+    if has_flag(args.clone(), "--json") {
+        let out: Vec<GroupJson> = Vec.with_capacity<GroupJson>(gs.len())
+        for g in gs { out.push(group_json(g)) }
+        std.sys.Stdio.write_out("${std.json.encode(GroupsJson { groups: out })}\n") ?? ()
+        return 0u8
+    }
+    std.sys.Stdio.write_out("group_by=${mode_s} groups=${gs.len()} in ${ms} ms\n") ?? ()
+    std.sys.Stdio.write_out("| ${mode_s} | count | avg_ms | p50_ms | p95_ms | p99_ms |\n") ?? ()
+    std.sys.Stdio.write_out("| --- | --- | --- | --- | --- | --- |\n") ?? ()
+    for g in gs {
+        let avg_s: str = fmt_fixed2(g.agg.avg_ms)
+        std.sys.Stdio.write_out("| ${g.key} | ${g.agg.count} | ${avg_s} | ${g.agg.p50_ms} | ${g.agg.p95_ms} | ${g.agg.p99_ms} |\n") ?? ()
+    }
+    0u8
+}
+
+/// Formats a float with two decimals (truncating), e.g. `12.34`.
+pub fn fmt_fixed2(x: f64) -> str {
+    let v: f64 = if x < 0.0f64 { 0.0f64 } else { x }
+    let cents: u64 = (v * 100.0f64 + 0.5f64).to_u64()
+    let whole: u64 = cents / 100u64
+    let frac: u64 = cents % 100u64
+    if frac < 10u64 { "${whole}.0${frac}" } else { "${whole}.${frac}" }
+}
+
+@derive(std.Json)
+struct QueryBench {
+    name: str,
+    count: u64,
+    value: u64,
+    p50_ns: u64,
+    p95_ns: u64,
+}
+
+@derive(std.Json)
+struct BenchJson {
+    n: u64,
+    mode: str,
+    ingest_ns: u64,
+    parse_ns: u64,
+    encode_bytes: u64,
+    raw_bytes: u64,
+    bytes_per_event: f64,
+    compression_ratio: f64,
+    events_per_s: f64,
+    decode_ns: u64,
+    blocks: u64,
+    segments: u64,
+    queries: Vec<QueryBench>,
+    agg_ns: u64,
+}
+
+fn pct_u64(vals: [u64], p: u64) -> u64 {
+    let n: u64 = vals.len()
+    if n == 0u64 { return 0u64 }
+    let rank: u64 = (p * n + 99u64) / 100u64
+    if rank == 0u64 { rank = 1u64 }
+    if rank > n { rank = n }
+    vals[rank - 1u64]
+}
+
+/// Fixed benchmark query set, shared with `bench/baseline.py` and `bench/sqlite_baseline.py`.
+/// Returns the 5 query structs plus `q95` index bookkeeping.
+pub fn bench_queries(min_ms: u64, max_ms: u64) -> Vec<Query> {
+    let span: u64 = if max_ms > min_ms { max_ms - min_ms } else { 0u64 }
+    let svcs: Vec<str> = ["api"]
+    let q1: Query = Query.all()
+    q1.from_ms = min_ms
+    q1.to_ms = min_ms + (span * 2u64) / 5u64
+    q1.limit = 50u64
+    let q2: Query = Query.all()
+    q2.text = "timeout".clone()
+    q2.limit = 50u64
+    let q3: Query = Query.all()
+    q3.services = svcs
+    q3.limit = 50u64
+    let q4: Query = Query.all()
+    q4.limit = 50u64
+    let q5: Query = Query.all()
+    q5.limit = 50u64
+    let out: Vec<Query> = Vec.with_capacity<Query>(5u64)
+    out.push(q1)
+    out.push(q2)
+    out.push(q3)
+    out.push(q4)
+    out.push(q5)
+    out
+}
+
+priv fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    let path: str = flag_value(args.clone(), "--file", "")
+    let n_arg: u64 = if args.len() >= 2u64 && !args[1u64].starts_with("--") {
+        parse_u64_or(args[1u64].clone(), 200000u64)
+    } else {
+        200000u64
+    }
+    let reps_raw: u64 = parse_u64_or(flag_value(args.clone(), "--reps", "7"), 7u64)
+    let reps: u64 = if reps_raw < 1u64 { 1u64 } else { reps_raw }
+    let mode: str = if path.len() > 0u64 { "file".clone() } else { "synthetic".clone() }
+    let t_parse0: u64 = std.perf.now_ns()
+    let evs: Vec<Event> = if path.len() > 0u64 {
+        let text: str = read_text_soft(path.clone())
+        let list: Vec<Event> = Vec.new<Event>()
+        for line in text.lines() {
+            let t: str = line.trim()
+            if t.len() == 0u64 { continue }
+            let dec: Option<EventIn> = try { .Some(std.json.decode<EventIn>(t.clone())?) } catch { _ => .None }
+            match dec {
+                .Some(ei) => list.push(event_from_in(ei)),
+                .None => ()
+            }
+        }
+        list
+    } else {
+        gen_events(n_arg)
+    }
+    let parse_ns: u64 = std.perf.now_ns() - t_parse0
+    let t1: u64 = std.perf.now_ns()
+    let st: Store = Store.new()
+    Store.add_all(mut st, evs)
+    let _seg: Option<Segment> = st.seal()
+    let ingest_ns: u64 = std.perf.now_ns() - t1
+    let n: u64 = st.events
+
+    // full decode round trip of every block (measures column decode + message reconstruction)
+    let td0: u64 = std.perf.now_ns()
+    let decoded: u64 = 0u64
+    for si in 0..st.segs.len() {
+        let seg: Segment = st.segs[si]
+        let raw: [u8] = seg.bytes.view_of()
+        for bi in 0..seg.blocks.len() {
+            let bm: BlockMeta = seg.blocks[bi]
+            let blk: [u8] = raw[bm.offset..bm.offset + bm.len.to_u64()]
+            let fb: FullBlock = decode_full(blk) ?? continue
+            let rows: Vec<Event> = full_to_events(fb)
+            decoded += rows.len()
+        }
+    }
+    let decode_ns: u64 = std.perf.now_ns() - td0
+
+    let first_ms: u64 = if st.segs.len() > 0u64 { ns_to_ms(st.segs[0u64].min_ts) } else { 0u64 }
+    let last_ms: u64 = ns_to_ms(newest_ts_ns(st))
+    let qs: Vec<Query> = bench_queries(first_ms, last_ms)
+    let names: Vec<str> = ["time_range_count", "text_timeout", "service_api", "p95_latency", "group_by_service"]
+    let qout: Vec<QueryBench> = Vec.with_capacity<QueryBench>(5u64)
+    for qi in 0..qs.len() {
+        let q: Query = qs[qi]
+        let times: Vec<u64> = Vec.with_capacity<u64>(reps)
+        let count: u64 = 0u64
+        let value: u64 = 0u64
+        for _ in 0..reps {
+            let t0: u64 = std.perf.now_ns()
+            if qi == 0u64 || qi == 1u64 || qi == 2u64 {
+                count = st.count(q.clone())
+            } else if qi == 3u64 {
+                let a: Agg = st.agg(q.clone())
+                count = a.count
+                value = a.p95_ms.to_u64()
+            } else {
+                let gs: Vec<Group> = st.group_by(q.clone(), 1u8)
+                let tot: u64 = 0u64
+                for g in gs { tot += g.agg.count }
+                count = tot
+                value = gs.len()
+            }
+            times.push(std.perf.now_ns() - t0)
+        }
+        let tsorted: Vec<u64> = times
+        tsorted.sort_unstable()
+        qout.push(QueryBench {
+            name: names[qi].clone(),
+            count,
+            value,
+            p50_ns: pct_u64(tsorted.view_of(), 50u64),
+            p95_ns: pct_u64(tsorted.view_of(), 95u64),
+        })
+    }
+    // aggregation timing: group_by service over the whole store
+    let agg_times: Vec<u64> = Vec.with_capacity<u64>(reps)
+    for _ in 0..reps {
+        let q: Query = Query.all()
+        let t0: u64 = std.perf.now_ns()
+        let gs: Vec<Group> = st.group_by(q, 1u8)
+        let _ = gs.len()
+        agg_times.push(std.perf.now_ns() - t0)
+    }
+    let agg_sorted: Vec<u64> = agg_times
+    agg_sorted.sort_unstable()
+    let agg_ns: u64 = pct_u64(agg_sorted.view_of(), 50u64)
+
+    let enc: u64 = st.encoded_bytes
+    let rawb: u64 = st.raw_bytes
+    let bpe: f64 = if n > 0u64 { enc.to_f64() / n.to_f64() } else { 0.0f64 }
+    let ratio: f64 = if enc > 0u64 { rawb.to_f64() / enc.to_f64() } else { 0.0f64 }
+    let elapsed_s: f64 = ingest_ns.to_f64() / 1_000_000_000.0
+    let eps: f64 = if elapsed_s > 0.0f64 { n.to_f64() / elapsed_s } else { 0.0f64 }
+    let _ = decoded
+    let out: BenchJson = BenchJson {
+        n,
+        mode,
+        ingest_ns,
+        parse_ns,
+        encode_bytes: enc,
+        raw_bytes: rawb,
+        bytes_per_event: bpe,
+        compression_ratio: ratio,
+        events_per_s: eps,
+        decode_ns,
+        blocks: st.blocks,
+        segments: st.segs.len(),
+        queries: qout,
+        agg_ns,
+    }
+    std.sys.Stdio.write_out("${std.json.encode(out)}\n") ?? ()
+    0u8
+}
+
+priv fn cmd_gen(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    let n: u64 = if args.len() >= 2u64 { parse_u64_or(args[1u64].clone(), 10000u64) } else { 10000u64 }
+    if n > 1_000_000u64 {
+        std.sys.Stdio.eprintln("bloodobserve: gen is capped at 1000000 events")
+        return 2u8
+    }
+    let b: std.text.Builder = std.text.Builder.with_capacity(n * 128u64 + 64u64)
+    let chunk: u64 = 10000u64
+    let produced: u64 = 0u64
+    // gen_events(n) is deterministic for a given n; produce the stream in one call
+    let evs: Vec<Event> = gen_events(n)
+    for e in evs {
+        b.push_str("{\"ts_ms\":${ns_to_ms(e.ts_ns)},\"level\":\"${level_name(e.level)}\",\"service\":\"${e.service}\",\"message\":\"${e.message}\",\"latency_ms\":${e.latency_ms},\"status\":${e.status},\"attrs\":\"${e.attrs}\"}\n")
+        produced += 1u64
+    }
+    let _ = chunk
+    let _ = produced
+    std.sys.Stdio.write_out(b.finish()) ?? ()
+    0u8
+}
+
+priv fn serve(data_dir: str, port: u16) -> u8 needs { std.sys.Host } {
+    provide { App(data_dir.clone()) } {
+        std.sys.Stdio.eprintln("bloodobserve: http://127.0.0.1:${port} data=${data_dir}")
+        try {
+            http.serve(port)?
+            0u8
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("bloodobserve: serve failed")
+                1u8
+            }
+        }
+    }
+}
+
+priv fn run() -> u8 needs { std.sys.Host } {
+    let args: Vec<str> = std.os.args()
+    if args.len() == 0u64 {
+        std.sys.Stdio.write_out(usage()) ?? ()
+        return 0u8
+    }
+    let cmd: str = args[0u64].clone()
+    match cmd {
+        "help" | "--help" | "-h" => {
+            std.sys.Stdio.write_out(usage()) ?? ()
+            0u8
+        }
+        "ingest" => cmd_ingest(args.clone()),
+        "query" => cmd_query(args.clone()),
+        "agg" => cmd_agg(args.clone()),
+        "bench" => cmd_bench(args.clone()),
+        "gen" => cmd_gen(args.clone()),
+        "serve" => {
+            let port_s: str = flag_value(args.clone(), "--port", DEFAULT_PORT)
+            let port: u64 = parse_u64_or(port_s, 8121u64)
+            let data_dir: str = flag_value(args.clone(), "--data", DEFAULT_DATA)
+            std.sys.Fs.make_dir_all(data_dir.clone()) ?? ()
+            serve(data_dir, port.to_u16())
+        }
+        _ => {
+            std.sys.Stdio.eprintln(usage())
+            2u8
+        }
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        0u8
+        run()
     }
 }

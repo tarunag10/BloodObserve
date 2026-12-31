@@ -1,0 +1,402 @@
+namespace blood_observe
+
+const MAX_JSON_BYTES: u64 = 33_554_432
+const SERVER_VERSION: str = "0.2.0"
+
+pub fn routes() -> Vec<http.Endpoint> {
+    [
+        http.get_route("/"),
+        http.get_route("/api/health"),
+        http.get_route("/api/stats"),
+        http.post_route("/api/ingest"),
+        http.post_route("/api/query"),
+        http.post_route("/api/agg"),
+        http.post_route("/api/histogram"),
+    ]
+}
+
+/// Request body for /api/query, /api/agg and /api/histogram. Every field is optional so the
+/// defaults match [[Query.all]]; unknown fields are ignored by the derived decoder.
+@derive(std.Json)
+struct QueryIn {
+    from_ms: Option<u64>,
+    to_ms: Option<u64>,
+    services: Option<Vec<str>>,
+    levels_min: Option<u8>,
+    levels_max: Option<u8>,
+    text: Option<str>,
+    min_latency: Option<u32>,
+    limit: Option<u64>,
+    group_by: Option<str>,
+    bucket_ms: Option<u64>,
+}
+
+@derive(std.Json)
+struct HealthOut {
+    ok: bool,
+    service: str,
+    events: u64,
+    version: str,
+}
+
+@derive(std.Json)
+struct StatsOut {
+    segments: u64,
+    blocks: u64,
+    events: u64,
+    encoded_bytes: u64,
+    raw_bytes: u64,
+    compression_ratio: f64,
+    terms: u64,
+    uptime_ms: u64,
+    events_per_s: f64,
+    p50_ms: u32,
+    p95_ms: u32,
+    p99_ms: u32,
+    error_events: u64,
+    last_event_ms: u64,
+    version: str,
+}
+
+@derive(std.Json)
+struct IngestOut {
+    accepted: u64,
+    bytes: u64,
+    ms: f64,
+    segments: u64,
+}
+
+@derive(std.Json)
+struct SRowJson {
+    ts_ms: u64,
+    level: str,
+    service: str,
+    message: str,
+    latency_ms: u32,
+    status: u16,
+    attrs: str,
+}
+
+@derive(std.Json)
+struct QueryOut {
+    count: u64,
+    ms: f64,
+    rows: Vec<SRowJson>,
+}
+
+@derive(std.Json)
+struct SGroupJson {
+    key: str,
+    count: u64,
+    avg_ms: f64,
+    p50_ms: u32,
+    p95_ms: u32,
+    p99_ms: u32,
+}
+
+@derive(std.Json)
+struct AggOut {
+    groups: Vec<SGroupJson>,
+    ms: f64,
+}
+
+@derive(std.Json)
+struct SBucketJson {
+    start_ms: u64,
+    count: u64,
+    p95_ms: u32,
+}
+
+@derive(std.Json)
+struct HistOut {
+    buckets: Vec<SBucketJson>,
+    bucket_ms: u64,
+    ms: f64,
+}
+
+fn bytes_to_text(b: [u8]) -> str {
+    std.text.from_utf8_lossy(b)
+}
+
+fn query_from_in(qi: QueryIn) -> Query {
+    let q: Query = Query.all()
+    q.from_ms = qi.from_ms ?? 0u64
+    q.to_ms = qi.to_ms ?? 0u64
+    q.services =
+        match qi.services {
+            .Some(v) => v.clone(),
+            .None => Vec.new<str>()
+        }
+    q.levels_min = qi.levels_min ?? 0u8
+    q.levels_max = qi.levels_max ?? LEVEL_MAX
+    q.text = match qi.text {
+        .Some(t) => t.clone(),
+        .None => "".clone()
+    }
+    q.min_latency = qi.min_latency ?? 0u32
+    let lim: u64 = qi.limit ?? 50u64
+    q.limit = if lim == 0u64 { 50u64 } else if lim > 1000u64 { 1000u64 } else { lim }
+    if q.levels_min > LEVEL_MAX { q.levels_min = LEVEL_MAX }
+    if q.levels_max > LEVEL_MAX { q.levels_max = LEVEL_MAX }
+    q
+}
+
+fn row_out(e: Event) -> SRowJson {
+    SRowJson {
+        ts_ms: ns_to_ms(e.ts_ns),
+        level: level_name(e.level).clone(),
+        service: e.service.clone(),
+        message: e.message.clone(),
+        latency_ms: e.latency_ms,
+        status: e.status,
+        attrs: e.attrs.clone(),
+    }
+}
+
+fn init_store(data_dir: str) -> Store needs { std.sys.Fs } {
+    let st: Store = load_store(data_dir.clone())
+    if st.events == 0u64 {
+        // seed on first start so the dashboard is never empty
+        Store.add_all(mut st, gen_events(5000u64))
+        match st.seal() {
+            .Some(seg) => {
+                if data_dir.len() > 0u64 {
+                    let _ok: bool = write_segment(data_dir.clone(), seg)
+                }
+            }
+            .None => ()
+        }
+    }
+    st.started_ns = std.perf.now_ns()
+    st
+}
+
+fn make_state(data_dir: str) -> std.sync.Shared<std.sync.Mutex<Store>> needs { std.sys.Fs } {
+    std.sync.Shared.new_mutex<Store>(init_store(data_dir))
+}
+
+fn handle_ingest(
+    state: std.sync.Shared<std.sync.Mutex<Store>>,
+    data_dir: str,
+    body: [u8],
+) -> http.Response needs { std.sys.Fs } {
+    if body.len() == 0u64 {
+        return http.Response.error_json(400, "empty_body", "body must be a JSON array of events or JSONL lines")
+    }
+    if body.len() > MAX_JSON_BYTES {
+        return http.Response.error_json(413, "payload_too_large", "body exceeds 32 MiB")
+    }
+    let text: str = bytes_to_text(body)
+    let t: str = text.trim()
+    if t.len() == 0u64 {
+        return http.Response.error_json(400, "empty_body", "body must be a JSON array of events or JSONL lines")
+    }
+    let events: Vec<Event> = Vec.new<Event>()
+    let first: u8 = std.text.byte(t, 0u64)
+    if first == 91u8 {
+        let decoded: Option<Vec<EventIn>> = try { .Some(std.json.decode<Vec<EventIn>>(t.clone())?) } catch { _ => .None }
+        match decoded {
+            .Some(list) => {
+                for ei in list { events.push(event_from_in(ei)) }
+            }
+            .None => return http.Response.error_json(400, "invalid_json", "body must be a JSON array of event objects or JSONL lines")
+        }
+    } else {
+        let bad: bool = false
+        for line in t.lines() {
+            let l: str = line.trim()
+            if l.len() == 0u64 { continue }
+            let dec: Option<EventIn> = try { .Some(std.json.decode<EventIn>(l.clone())?) } catch { _ => .None }
+            match dec {
+                .Some(ei) => events.push(event_from_in(ei)),
+                .None => bad = true
+            }
+        }
+        if bad || events.len() == 0u64 {
+            return http.Response.error_json(400, "invalid_json", "every JSONL line must be an event object")
+        }
+    }
+    if events.len() > MAX_BATCH_EVENTS {
+        return http.Response.error_json(400, "too_many_events", "at most 100000 events per ingest batch")
+    }
+    let accepted: u64 = events.len()
+    let t0: u64 = std.perf.now_ns()
+    let segments: u64 = std.sync.Shared.with_mutex(state, { mut s =>
+        Store.add_all(mut s, events)
+        let w: u64 = 0u64
+        match s.seal() {
+            .Some(seg) => {
+                let _ok: bool = write_segment(data_dir.clone(), seg)
+                w = 1u64
+            }
+            .None => ()
+        }
+        w
+    })
+    let ms: f64 = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+    http.Response.json(200, IngestOut { accepted, bytes: body.len(), ms, segments })
+}
+
+fn handle_query(state: std.sync.Shared<std.sync.Mutex<Store>>, body: [u8]) -> http.Response {
+    let qi: QueryIn = std.json.decode_bytes<QueryIn>(body) catch {
+        _ => return http.Response.error_json(400, "invalid_json", "body must be a query object")
+    }
+    let q: Query = query_from_in(qi)
+    if q.to_ms > 0u64 && q.from_ms > q.to_ms {
+        return http.Response.error_json(400, "invalid_range", "from_ms must be <= to_ms")
+    }
+    if q.levels_min > q.levels_max {
+        return http.Response.error_json(400, "invalid_levels", "levels_min must be <= levels_max")
+    }
+    let t0: u64 = std.perf.now_ns()
+    let res: QueryResult = std.sync.Shared.with_mutex(state, { s => s.query(q.clone()) })
+    let ms: f64 = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+    let rows: Vec<SRowJson> = Vec.with_capacity<SRowJson>(res.rows.len())
+    for e in res.rows { rows.push(row_out(e)) }
+    http.Response.json(200, QueryOut { count: res.count, ms, rows })
+}
+
+fn handle_agg(state: std.sync.Shared<std.sync.Mutex<Store>>, body: [u8]) -> http.Response {
+    let qi: QueryIn = std.json.decode_bytes<QueryIn>(body) catch {
+        _ => return http.Response.error_json(400, "invalid_json", "body must be a query object with group_by")
+    }
+    let by: str = match qi.group_by {
+        .Some(g) => g.clone(),
+        .None => "service".clone()
+    }
+    let mode: u8 = if by == "service" {
+        1u8
+    } else if by == "level" {
+        2u8
+    } else if by == "minute" || by == "min" {
+        3u8
+    } else {
+        return http.Response.error_json(400, "invalid_group_by", "group_by must be service, level or minute")
+    }
+    let q: Query = query_from_in(qi)
+    if q.to_ms > 0u64 && q.from_ms > q.to_ms {
+        return http.Response.error_json(400, "invalid_range", "from_ms must be <= to_ms")
+    }
+    let t0: u64 = std.perf.now_ns()
+    let gs: Vec<Group> = std.sync.Shared.with_mutex(state, { s => s.group_by(q.clone(), mode) })
+    let ms: f64 = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+    let out: Vec<SGroupJson> = Vec.with_capacity<SGroupJson>(gs.len())
+    for g in gs {
+        out.push(SGroupJson {
+            key: g.key.clone(),
+            count: g.agg.count,
+            avg_ms: g.agg.avg_ms,
+            p50_ms: g.agg.p50_ms,
+            p95_ms: g.agg.p95_ms,
+            p99_ms: g.agg.p99_ms,
+        })
+    }
+    http.Response.json(200, AggOut { groups: out, ms })
+}
+
+fn handle_histogram(state: std.sync.Shared<std.sync.Mutex<Store>>, body: [u8]) -> http.Response {
+    let qi: QueryIn = std.json.decode_bytes<QueryIn>(body) catch {
+        _ => return http.Response.error_json(400, "invalid_json", "body must be a query object with bucket_ms")
+    }
+    let raw_bucket: u64 = qi.bucket_ms ?? 60000u64
+    let bucket_ms: u64 = if raw_bucket == 0u64 { 60000u64 } else if raw_bucket > 86400000u64 { 86400000u64 } else { raw_bucket }
+    let q: Query = query_from_in(qi)
+    if q.to_ms > 0u64 && q.from_ms > q.to_ms {
+        return http.Response.error_json(400, "invalid_range", "from_ms must be <= to_ms")
+    }
+    let t0: u64 = std.perf.now_ns()
+    let bs: Vec<Bucket> = std.sync.Shared.with_mutex(state, { s => s.histogram(q.clone(), bucket_ms) })
+    let ms: f64 = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+    let out: Vec<SBucketJson> = Vec.with_capacity<SBucketJson>(bs.len())
+    for b in bs {
+        out.push(SBucketJson { start_ms: b.start_ms, count: b.count, p95_ms: b.p95_ms })
+    }
+    http.Response.json(200, HistOut { buckets: out, bucket_ms, ms })
+}
+
+fn dispatch(
+    state: std.sync.Shared<std.sync.Mutex<Store>>,
+    data_dir: str,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs } {
+    match req.route_id() {
+        0u32 => http.Response.text(200, INDEX_HTML.clone()).with_content_type("text/html; charset=utf-8"),
+        1u32 => {
+            let events: u64 = std.sync.Shared.with_mutex(state, { s => s.events })
+            http.Response.json(200, HealthOut { ok: true, service: "bloodobserve".clone(), events, version: SERVER_VERSION.clone() })
+        }
+        2u32 => {
+            let st: StoreStats = std.sync.Shared.with_mutex(state, { s => s.stats() })
+            let allq: Query = Query.all()
+            let allq_lim: Query = Query.all()
+            allq_lim.limit = 1u64
+            let a: Agg = std.sync.Shared.with_mutex(state, { s => s.agg(allq) })
+            let errq: Query = Query.all()
+            errq.levels_min = LEVEL_ERROR
+            errq.limit = 1u64
+            let errors: u64 = std.sync.Shared.with_mutex(state, { s => s.count(errq) })
+            let last_ns: u64 = std.sync.Shared.with_mutex(state, { s => newest_ts_ns(s) })
+            let ratio: f64 = if st.encoded_bytes > 0u64 { st.raw_bytes.to_f64() / st.encoded_bytes.to_f64() } else { 0.0f64 }
+            let started_ns: u64 = std.sync.Shared.with_mutex(state, { s => s.started_ns })
+            let uptime_ms: u64 = if std.perf.now_ns() > started_ns { (std.perf.now_ns() - started_ns) / 1_000_000u64 } else { 0u64 }
+            let secs: f64 = if uptime_ms > 0u64 { uptime_ms.to_f64() / 1000.0f64 } else { 0.001f64 }
+            let eps: f64 = st.events.to_f64() / secs
+            http.Response.json(200, StatsOut {
+                segments: st.segments,
+                blocks: st.blocks,
+                events: st.events,
+                encoded_bytes: st.encoded_bytes,
+                raw_bytes: st.raw_bytes,
+                compression_ratio: ratio,
+                terms: st.terms,
+                uptime_ms,
+                events_per_s: eps,
+                p50_ms: a.p50_ms,
+                p95_ms: a.p95_ms,
+                p99_ms: a.p99_ms,
+                error_events: errors,
+                last_event_ms: ns_to_ms(last_ns),
+                version: SERVER_VERSION.clone(),
+            })
+        }
+        3u32 => {
+            let body: [u8] = req.body_bytes()
+            handle_ingest(state, data_dir.clone(), body)
+        }
+        4u32 => {
+            let body: [u8] = req.body_bytes()
+            if body.len() > MAX_JSON_BYTES { return http.Response.error_json(413, "payload_too_large", "body exceeds 32 MiB") }
+            handle_query(state, body)
+        }
+        5u32 => {
+            let body: [u8] = req.body_bytes()
+            if body.len() > MAX_JSON_BYTES { return http.Response.error_json(413, "payload_too_large", "body exceeds 32 MiB") }
+            handle_agg(state, body)
+        }
+        6u32 => {
+            let body: [u8] = req.body_bytes()
+            if body.len() > MAX_JSON_BYTES { return http.Response.error_json(413, "payload_too_large", "body exceeds 32 MiB") }
+            handle_histogram(state, body)
+        }
+        _ => http.Response.error_json(404, "not_found", "route not found"),
+    }
+}
+
+/// `http.App` layer: the observability JSON API and the inline dashboard. Loads `seg-*.bos` from
+/// `data_dir` at startup, seeds 5000 synthetic events when empty, and persists every ingest as a
+/// new segment file (empty `data_dir` keeps everything in memory).
+pub layer App(data_dir: str): http.App needs { std.sys.Fs } {
+    let state: std.sync.Shared<std.sync.Mutex<Store>> = make_state(data_dir)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let rts: Vec<http.Endpoint> = routes()
+        for i in 0..rts.len() {
+            b.add_endpoint(rts[i], i.to_u32())?
+        }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) { return res }
+        dispatch(state, data_dir, req)
+    }
+}

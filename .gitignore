@@ -1,4 +1,7 @@
 app
-eval_app
-desktop/observe-desktop
+data/
 .blood/
+bench/corpus.jsonl
+bench/__pycache__/
+*.bos
+*.jsonl
