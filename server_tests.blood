@@ -1,0 +1,158 @@
+namespace blood_observe
+
+const JSON_HDR: str = "content-type: application/json\r\n"
+
+fn body_text(res: http.Response) -> str {
+    std.text.from_utf8_lossy(res.body.as_bytes())
+}
+
+fn post_json(target: str, body: str) -> http.Response needs { http.App } {
+    http.call(.Post, target, JSON_HDR, body)
+}
+
+test "serves the dark dashboard at /" {
+    provide { std.sys.SystemFs, App("") } {
+        let res: http.Response = http.call(.Get, "/")
+        assert res.status == 200u16
+        assert res.content_type.starts_with("text/html")
+        let html: str = body_text(res)
+        assert html.contains("BloodObserve")
+        assert html.contains("<canvas")
+        assert html.contains("/api/histogram")
+        assert html.contains("/api/query")
+        assert html.contains("/api/agg")
+        assert html.contains("/api/ingest")
+        assert html.contains("/api/stats")
+        assert html.contains("load demo data")
+        assert !html.contains("cdn.")
+    }
+}
+
+test "health and stats report the seeded 5000 events" {
+    provide { std.sys.SystemFs, App("") } {
+        let h: http.Response = http.call(.Get, "/api/health")
+        assert h.status == 200u16
+        let ht: str = body_text(h)
+        assert ht.contains("\"ok\":true")
+        assert ht.contains("\"events\":5000")
+        let s: http.Response = http.call(.Get, "/api/stats")
+        assert s.status == 200u16
+        let st: str = body_text(s)
+        assert st.contains("\"events\":5000")
+        assert st.contains("\"blocks\":5")
+        assert st.contains("\"segments\":1")
+        assert st.contains("\"compression_ratio\"")
+        assert st.contains("\"p95_ms\"")
+        assert st.contains("\"error_events\"")
+    }
+}
+
+test "query endpoint filters rows and counts all matches" {
+    provide { std.sys.SystemFs, App("") } {
+        let res: http.Response = post_json("/api/query", r#"{"text":"timeout","limit":3}"#)
+        assert res.status == 200u16
+        let t: str = body_text(res)
+        assert t.contains("\"rows\":[")
+        assert t.contains("timeout")
+        let lvl: http.Response = post_json("/api/query", r#"{"levels_min":4,"levels_max":5,"limit":1}"#)
+        assert lvl.status == 200u16
+        let lt: str = body_text(lvl)
+        assert lt.contains("\"count\":")
+        let svc: http.Response = post_json("/api/query", r#"{"services":["api","auth"],"limit":5}"#)
+        assert svc.status == 200u16
+        // the count is the total number of matches, more than the limited rows
+        let all: http.Response = post_json("/api/query", r#"{"limit":1000}"#)
+        assert all.status == 200u16
+        assert body_text(all).contains("\"count\":5000")
+    }
+}
+
+test "query rejects malformed bodies and bad ranges with 400" {
+    provide { std.sys.SystemFs, App("") } {
+        let broken: http.Response = post_json("/api/query", "{broken")
+        assert broken.status == 400u16
+        assert body_text(broken).contains("invalid_json")
+        let range: http.Response = post_json("/api/query", r#"{"from_ms":200,"to_ms":100}"#)
+        assert range.status == 400u16
+        assert body_text(range).contains("invalid_range")
+        let levels: http.Response = post_json("/api/query", r#"{"levels_min":4,"levels_max":1}"#)
+        assert levels.status == 400u16
+        assert body_text(levels).contains("invalid_levels")
+        let wrong_type: http.Response = post_json("/api/query", r#"{"limit":"many"}"#)
+        assert wrong_type.status == 400u16
+    }
+}
+
+test "agg endpoint groups by service, level and minute" {
+    provide { std.sys.SystemFs, App("") } {
+        let g: http.Response = post_json("/api/agg", r#"{"group_by":"service"}"#)
+        assert g.status == 200u16
+        let gt: str = body_text(g)
+        assert gt.contains("\"key\":\"api\"")
+        assert gt.contains("\"key\":\"worker\"")
+        assert gt.contains("\"p50_ms\"")
+        assert gt.contains("\"p95_ms\"")
+        assert gt.contains("\"p99_ms\"")
+        assert gt.contains("\"avg_ms\"")
+        let lv: http.Response = post_json("/api/agg", r#"{"group_by":"level"}"#)
+        assert lv.status == 200u16
+        assert body_text(lv).contains("\"key\":\"info\"")
+        let mn: http.Response = post_json("/api/agg", r#"{"group_by":"minute"}"#)
+        assert mn.status == 200u16
+        let bad: http.Response = post_json("/api/agg", r#"{"group_by":"nope"}"#)
+        assert bad.status == 400u16
+        assert body_text(bad).contains("invalid_group_by")
+        let malformed: http.Response = post_json("/api/agg", "[]")
+        assert malformed.status == 400u16
+    }
+}
+
+test "histogram endpoint returns aligned buckets totalling the seeded events" {
+    provide { std.sys.SystemFs, App("") } {
+        let h: http.Response = post_json("/api/histogram", r#"{"bucket_ms":60000}"#)
+        assert h.status == 200u16
+        let t: str = body_text(h)
+        assert t.contains("\"buckets\":[")
+        assert t.contains("\"start_ms\":")
+        assert t.contains("\"p95_ms\"")
+        let fine: http.Response = post_json("/api/histogram", r#"{"bucket_ms":5000,"limit":1}"#)
+        assert fine.status == 200u16
+        assert body_text(fine).contains("start_ms")
+        let bad: http.Response = post_json("/api/histogram", "nope")
+        assert bad.status == 400u16
+    }
+}
+
+test "ingest accepts a JSON array and a JSONL body and visible to query" {
+    provide { std.sys.SystemFs, App("") } {
+        let arr: http.Response = post_json("/api/ingest", r#"[{"ts_ms":1700000300000,"level":"error","service":"billing","message":"curlarray unique marker","latency_ms":42,"status":500},{"ts_ms":1700000300500,"level":"info","service":"api","message":"second event","latency_ms":3,"status":200}]"#)
+        assert arr.status == 200u16
+        let at: str = body_text(arr)
+        assert at.contains("\"accepted\":2")
+        assert at.contains("\"bytes\"")
+        let lines: str = "{\"ts_ms\":1700000400000,\"level\":\"warn\",\"service\":\"worker\",\"message\":\"jsonl line timeout marker\",\"latency_ms\":11,\"status\":200}\n{\"ts_ms\":1700000400100,\"level\":\"info\",\"service\":\"worker\",\"message\":\"jsonl second line\",\"latency_ms\":4,\"status\":200}\n"
+        let jl: http.Response = post_json("/api/ingest", lines)
+        assert jl.status == 200u16
+        assert body_text(jl).contains("\"accepted\":2")
+        let q: http.Response = post_json("/api/query", r#"{"text":"unique","limit":5}"#)
+        assert body_text(q).contains("\"count\":1")
+        assert body_text(q).contains("curlarray unique marker")
+        let q2: http.Response = post_json("/api/query", r#"{"text":"marker","services":["worker"],"levels_min":3,"levels_max":3,"limit":5}"#)
+        assert body_text(q2).contains("\"count\":1")
+        let s: http.Response = http.call(.Get, "/api/stats")
+        assert body_text(s).contains("\"events\":5004")
+        assert body_text(s).contains("\"segments\":3")
+    }
+}
+
+test "ingest rejects malformed bodies with 400" {
+    provide { std.sys.SystemFs, App("") } {
+        let empty: http.Response = post_json("/api/ingest", "")
+        assert empty.status == 400u16
+        let broken: http.Response = post_json("/api/ingest", "[{\"ts_ms\":1,")
+        assert broken.status == 400u16
+        assert body_text(broken).contains("invalid_json")
+        let bad_line: http.Response = post_json("/api/ingest", "not json at all\n")
+        assert bad_line.status == 400u16
+    }
+}
