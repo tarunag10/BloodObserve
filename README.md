@@ -209,6 +209,10 @@ Losses, stated honestly: **sqlite3 beats Blood on Q1** (3.958 ms vs 5.232 ms) be
 5. CLI/SDK: OpenAPI schema, typed client, `--watch` tail ingest, Prometheus exposition endpoint.
 6. SIMD filters (vectorized level/service/ts comparisons), mmap-backed segments, zero-copy decode.
 
+## BloodWorks
+
+Part of the [BloodWorks](https://github.com/tarunag10/BloodWorks) Blood fleet (hub README, catalog and the generated per-repo verification ledger: [docs/FLEET_VERIFICATION.md](https://github.com/tarunag10/BloodWorks/blob/main/docs/FLEET_VERIFICATION.md)).
+
 ## License
 
 MIT — see [LICENSE](LICENSE). Part of the BloodWorks fleet.
