@@ -98,6 +98,7 @@ pub fn Store.prune_oldest(mut s: Store, keep: u64) -> Vec<u64> {
     dropped
 }
 
+@derive(Copy)
 pub struct StoreStats {
     pub segments: u64,
     pub blocks: u64,
@@ -158,11 +159,8 @@ pub fn Store.query(s: Store, q: Query) -> QueryResult {
     let count: u64 = 0
     let cands: Vec<(u64, u64)> = s.candidates(qterms.view_of(), from_ns, to_ns)
     for c in cands {
-        let si: u64 = c.0
-        let bi: u64 = c.1
-        let bm: BlockMeta = s.segs[si].blocks[bi]
-        let raw: [u8] = s.segs[si].bytes.view_of()
-        let blk: [u8] = raw[bm.offset..bm.offset + bm.len.to_u64()]
+        let seg: Segment = s.segs[c.0]
+        let blk: [u8] = seg.block_slice(c.1) ?? continue
         let fb: FullBlock = decode_full(blk) ?? continue
         let ids: Vec<u32> = match_full(fb, q, qterms.view_of(), from_ns, to_ns)
         count += ids.len()
@@ -191,9 +189,8 @@ pub fn Store.count(s: Store, q: Query) -> u64 {
     let count: u64 = 0
     let cands: Vec<(u64, u64)> = s.candidates(qterms.view_of(), from_ns, to_ns)
     for c in cands {
-        let bm: BlockMeta = s.segs[c.0].blocks[c.1]
-        let raw: [u8] = s.segs[c.0].bytes.view_of()
-        let blk: [u8] = raw[bm.offset..bm.offset + bm.len.to_u64()]
+        let seg: Segment = s.segs[c.0]
+        let blk: [u8] = seg.block_slice(c.1) ?? continue
         let light: LightBlock = decode_light(blk) ?? continue
         let ids: Vec<u32> = match_light(light, q, qterms.view_of(), from_ns, to_ns)
         count += ids.len()
@@ -209,9 +206,8 @@ pub fn Store.agg(s: Store, q: Query) -> Agg {
     let lat: Vec<u32> = Vec.with_capacity<u32>(256u64)
     let cands: Vec<(u64, u64)> = s.candidates(qterms.view_of(), from_ns, to_ns)
     for c in cands {
-        let bm: BlockMeta = s.segs[c.0].blocks[c.1]
-        let raw: [u8] = s.segs[c.0].bytes.view_of()
-        let blk: [u8] = raw[bm.offset..bm.offset + bm.len.to_u64()]
+        let seg: Segment = s.segs[c.0]
+        let blk: [u8] = seg.block_slice(c.1) ?? continue
         let light: LightBlock = decode_light(blk) ?? continue
         let ids: Vec<u32> = match_light(light, q, qterms.view_of(), from_ns, to_ns)
         for id in ids { lat.push(light.latency[id.to_u64()]) }
@@ -230,9 +226,8 @@ pub fn Store.group_by(s: Store, q: Query, mode: u8) -> Vec<Group> {
     let lats: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(32u64)
     let cands: Vec<(u64, u64)> = s.candidates(qterms.view_of(), from_ns, to_ns)
     for c in cands {
-        let bm: BlockMeta = s.segs[c.0].blocks[c.1]
-        let raw: [u8] = s.segs[c.0].bytes.view_of()
-        let blk: [u8] = raw[bm.offset..bm.offset + bm.len.to_u64()]
+        let seg: Segment = s.segs[c.0]
+        let blk: [u8] = seg.block_slice(c.1) ?? continue
         let light: LightBlock = decode_light(blk) ?? continue
         let ids: Vec<u32> = match_light(light, q, qterms.view_of(), from_ns, to_ns)
         for id in ids {
@@ -274,9 +269,8 @@ pub fn Store.histogram(s: Store, q: Query, bucket_ms: u64) -> Vec<Bucket> {
     let lats: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(64u64)
     let cands: Vec<(u64, u64)> = s.candidates(qterms.view_of(), from_ns, to_ns)
     for c in cands {
-        let bm: BlockMeta = s.segs[c.0].blocks[c.1]
-        let raw: [u8] = s.segs[c.0].bytes.view_of()
-        let blk: [u8] = raw[bm.offset..bm.offset + bm.len.to_u64()]
+        let seg: Segment = s.segs[c.0]
+        let blk: [u8] = seg.block_slice(c.1) ?? continue
         let light: LightBlock = decode_light(blk) ?? continue
         let ids: Vec<u32> = match_light(light, q, qterms.view_of(), from_ns, to_ns)
         for id in ids {
@@ -350,9 +344,7 @@ pub fn Store.all_events(s: Store) -> Vec<Event> {
     for id in 0..s.segs.len() {
         let seg: Segment = s.segs[id]
         for bi in 0..seg.blocks.len() {
-            let bm: BlockMeta = seg.blocks[bi]
-            let raw: [u8] = seg.bytes.view_of()
-            let blk: [u8] = raw[bm.offset..bm.offset + bm.len.to_u64()]
+            let blk: [u8] = seg.block_slice(bi) ?? continue
             let fb: FullBlock = decode_full(blk) ?? continue
             let evs: Vec<Event> = full_to_events(fb)
             for e in evs { out.push(e.clone()) }
@@ -365,9 +357,9 @@ pub fn Store.all_events(s: Store) -> Vec<Event> {
 test "store ingests, seals, and queries a small corpus" {
     let s: Store = Store.new()
     for i in 0..3000u64 {
-        let svc: str = if i % 3u64 == 0u64 { "api".clone() } else if i % 3u64 == 1u64 { "auth".clone() } else { "billing".clone() }
+        let svc: str = if i % 3u64 == 0u64 { "api" } else if i % 3u64 == 1u64 { "auth" } else { "billing" }
         let lvl: u8 = if i % 5u64 == 0u64 { 4u8 } else { 2u8 }
-        let msg: str = if i % 7u64 == 0u64 { "db connection timeout".clone() } else { "request completed ok".clone() }
+        let msg: str = if i % 7u64 == 0u64 { "db connection timeout" } else { "request completed ok" }
         Store.add(mut s, Event { ts_ns: 1700000000000000000u64 + i * 25000000u64, level: lvl, service: svc, message: msg, latency_ms: (5u64 + i % 40u64).to_u32(), status: 200u16, attrs: "" })
     }
     let seg1: Segment = s.seal() ?? Segment { id: 0u64, bytes: Vec.new<u8>(), blocks: Vec.new<BlockMeta>(), terms: Vec.new<TermIndex>(), events: 0u64, raw_bytes: 0u64, encoded_bytes: 0u64, min_ts: 0u64, max_ts: 0u64 }

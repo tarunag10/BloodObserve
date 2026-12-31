@@ -5,7 +5,7 @@ const DEFAULT_PORT: str = "8121"
 const VERSION: str = "0.2.0"
 
 priv fn usage() -> str {
-    "usage: bloodobserve <command> [args]\n\ncommands:\n  ingest <events.jsonl> --data DIR\n  query --data DIR [--from-ms N] [--to-ms N] [--service S]... [--min-level LEVEL] [--text \"a b\"] [--min-latency N] [--limit 50] [--json]\n  agg --data DIR [--group-by service|level|minute] [--range-ms N] [--min-level LEVEL] [--text \"a b\"] [--json]\n  bench [n] [--file corpus.jsonl] [--reps 7]\n  gen [n]\n  serve [--port 8121] [--data DIR]\n  help\n\nevents jsonl line: {\"ts_ms\":..,\"level\":\"info\",\"service\":\"api\",\"message\":\"..\",\"latency_ms\":12,\"status\":200,\"attrs\":\"\"}\nlevels: trace=0 debug=1 info=2 warn=3 error=4 fatal=5\n"
+    "usage: bloodobserve <command> [args]\n\ncommands:\n  ingest <events.jsonl> --data DIR [--keep N]\n  query --data DIR [--from-ms N] [--to-ms N] [--service S]... [--min-level LEVEL] [--text \"a b\"] [--min-latency N] [--limit 50] [--json]\n  agg --data DIR [--group-by service|level|minute] [--range-ms N] [--min-level LEVEL] [--text \"a b\"] [--top N] [--json]\n  bench [n] [--file corpus.jsonl] [--reps 7]\n  gen [n]\n  serve [--port 8121] [--data DIR]\n  help\n\nevents jsonl line: {\"ts_ms\":..,\"level\":\"info\",\"service\":\"api\",\"message\":\"..\",\"latency_ms\":12,\"status\":200,\"attrs\":\"\"}\nlevels: trace=0 debug=1 info=2 warn=3 error=4 fatal=5\n"
 }
 
 priv fn flag_value(args: Vec<str>, flag: str, fallback: str) -> str {
@@ -33,14 +33,18 @@ priv fn has_flag(args: Vec<str>, flag: str) -> bool {
 }
 
 priv fn parse_u64_or(s: str, fallback: u64) -> u64 {
-    std.num.parse_u64(s) catch { _ => fallback }
+    std.num.parse_u64(s) catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback
+    }
 }
 
-priv fn read_text_soft(path: str) -> str needs { std.sys.Fs } {
+priv fn read_text_soft(path: str) -> Option<str> needs { std.sys.Fs } {
     try {
-        std.sys.Fs.read_text(path)?
+        .Some(std.sys.Fs.read_text(path)?)
     } catch {
-        _ => ""
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None
     }
 }
 
@@ -62,7 +66,10 @@ priv fn parse_seg_id(name: str) -> Option<u64> {
     let raw: [u8] = name
     let digits: [u8] = raw[4u64..name.len() - 4u64]
     let s: str = std.text.from_utf8_lossy(digits)
-    let v: u64 = std.num.parse_u64(s) catch { _ => return .None }
+    let v: u64 = std.num.parse_u64(s) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None
+    }
     .Some(v)
 }
 
@@ -74,22 +81,22 @@ pub fn load_store(dir: str) -> Store needs { std.sys.Fs } {
     let entries: Vec<std.sys.DirEntry> = try {
         std.sys.Fs.list(dir.clone())?
     } catch {
-        _ => return st
+        std.sys.IoError { .. } => return st
     }
     let ids: Vec<u64> = Vec.new<u64>()
     for e in entries {
-        match parse_seg_id(e.name.clone()) {
+        match parse_seg_id(e.name) {
             .Some(id) => ids.push(id),
             .None => ()
         }
     }
     ids.sort_unstable()
     for id in ids {
-        let path: str = std.path.join(dir.clone(), "seg-${id}.bos")
+        let path: str = std.path.join(dir, "seg-${id}.bos")
         let raw: Vec<u8> = try {
             std.sys.Fs.read(path)?
         } catch {
-            _ => continue
+            std.sys.IoError { .. } => continue
         }
         if raw.len() == 0u64 { continue }
         let _ok: bool = Store.load_segment(mut st, id, move raw)
@@ -106,13 +113,18 @@ pub fn write_segment(dir: str, seg: Segment) -> bool needs { std.sys.Fs } {
         std.sys.Fs.write_atomic(path, seg.bytes.view_of())?
         true
     } catch {
-        _ => false
+        std.sys.IoError { .. } => false
     }
 }
 
-priv fn remove_segment_file(dir: str, id: u64) needs { std.sys.Fs } {
-    let path: str = std.path.join(dir.clone(), "seg-${id}.bos")
-    let _ = try { std.sys.Fs.remove(path)? } catch { _ => () }
+priv fn remove_segment_file(dir: str, id: u64) -> bool needs { std.sys.Fs } {
+    let path: str = std.path.join(dir, "seg-${id}.bos")
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
 }
 
 @derive(std.Json)
@@ -219,7 +231,7 @@ priv fn cmd_ingest(args: Vec<str>) -> u8 needs { std.sys.Host } {
     }
     let path: str = args[1u64].clone()
     let data_dir: str = flag_value(args.clone(), "--data", DEFAULT_DATA)
-    let text: str = read_text_soft(path.clone())
+    let text: str = read_text_soft(path.clone()) ?? ""
     if text.len() == 0u64 {
         std.sys.Stdio.eprintln("bloodobserve: cannot read ${path} (or it is empty)")
         return 1u8
@@ -232,7 +244,7 @@ priv fn cmd_ingest(args: Vec<str>) -> u8 needs { std.sys.Host } {
     for line in text.lines() {
         let t: str = line.trim()
         if t.len() == 0u64 { continue }
-        let dec: Option<EventIn> = try { .Some(std.json.decode<EventIn>(t.clone())?) } catch { _ => .None }
+        let dec: Option<EventIn> = try { .Some(std.json.decode<EventIn>(t.clone())?) } catch { std.json.Bad { .. } => .None }
         match dec {
             .Some(ei) => {
                 Store.add(mut st, event_from_in(ei))
@@ -240,7 +252,7 @@ priv fn cmd_ingest(args: Vec<str>) -> u8 needs { std.sys.Host } {
                 if accepted % MAX_BATCH_EVENTS == 0u64 {
                     match st.seal() {
                         .Some(seg) => {
-                            let _ok: bool = write_segment(data_dir.clone(), seg)
+                            let _ok: bool = write_segment(data_dir, seg)
                             written += 1u64
                         }
                         .None => ()
@@ -252,13 +264,24 @@ priv fn cmd_ingest(args: Vec<str>) -> u8 needs { std.sys.Host } {
     }
     match st.seal() {
         .Some(seg) => {
-            let _ok: bool = write_segment(data_dir.clone(), seg)
+            let _ok: bool = write_segment(data_dir, seg)
             written += 1u64
         }
         .None => ()
     }
+    // optional retention: --keep N keeps only the newest N segments
+    let keep: u64 = parse_u64_or(flag_value(args.clone(), "--keep", ""), 0u64)
+    let pruned: u64 = 0u64
+    if keep > 0u64 {
+        let dropped: Vec<u64> = st.prune_oldest(keep)
+        for id in dropped {
+            let _ok: bool = remove_segment_file(data_dir, id)
+            pruned += 1u64
+        }
+    }
     let ms: f64 = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
-    std.sys.Stdio.write_out("ingested ${accepted} events (${skipped} skipped lines) from ${path} in ${ms} ms; segments written: ${written}; total events: ${st.events}; encoded bytes: ${st.encoded_bytes}\n") ?? ()
+    let prune_msg: str = if keep > 0u64 { "; pruned ${pruned} old segment(s), keeping ${keep}" } else { "" }
+    std.sys.Stdio.write_out("ingested ${accepted} events (${skipped} skipped lines) from ${path} in ${ms} ms; segments written: ${written}; total events: ${st.events}; encoded bytes: ${st.encoded_bytes}${prune_msg}\n") ?? ()
     0u8
 }
 
@@ -299,6 +322,17 @@ struct GroupsJson {
     groups: Vec<GroupJson>,
 }
 
+@derive(std.Json)
+struct TopJson {
+    key: str,
+    count: u64,
+}
+
+@derive(std.Json)
+struct TopsJson {
+    services: Vec<TopJson>,
+}
+
 fn group_json(g: Group) -> GroupJson {
     GroupJson {
         key: g.key.clone(),
@@ -321,6 +355,21 @@ priv fn cmd_agg(args: Vec<str>) -> u8 needs { std.sys.Host } {
         let newest: u64 = ns_to_ms(newest_ts_ns(st))
         q.from_ms = if newest > range_ms { newest - range_ms } else { 0u64 }
         q.to_ms = 0u64
+    }
+    let top_n: u64 = parse_u64_or(flag_value(args.clone(), "--top", ""), 0u64)
+    if top_n > 0u64 {
+        let top: Vec<NamedCount> = st.top_services(q.clone(), top_n)
+        if has_flag(args.clone(), "--json") {
+            let out: Vec<TopJson> = Vec.with_capacity<TopJson>(top.len())
+            for t in top { out.push(TopJson { key: t.key.clone(), count: t.count }) }
+            std.sys.Stdio.write_out("${std.json.encode(TopsJson { services: out })}\n") ?? ()
+            return 0u8
+        }
+        std.sys.Stdio.write_out("| service | count |\n| --- | --- |\n") ?? ()
+        for t in top {
+            std.sys.Stdio.write_out("| ${t.key} | ${t.count} |\n") ?? ()
+        }
+        return 0u8
     }
     let t0: u64 = std.perf.now_ns()
     let gs: Vec<Group> = st.group_by(q.clone(), mode)
@@ -396,7 +445,7 @@ pub fn bench_queries(min_ms: u64, max_ms: u64) -> Vec<Query> {
     q1.to_ms = min_ms + (span * 2u64) / 5u64
     q1.limit = 50u64
     let q2: Query = Query.all()
-    q2.text = "timeout".clone()
+    q2.text = "timeout"
     q2.limit = 50u64
     let q3: Query = Query.all()
     q3.services = svcs
@@ -423,15 +472,15 @@ priv fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Host } {
     }
     let reps_raw: u64 = parse_u64_or(flag_value(args.clone(), "--reps", "7"), 7u64)
     let reps: u64 = if reps_raw < 1u64 { 1u64 } else { reps_raw }
-    let mode: str = if path.len() > 0u64 { "file".clone() } else { "synthetic".clone() }
+    let mode: str = if path.len() > 0u64 { "file" } else { "synthetic" }
     let t_parse0: u64 = std.perf.now_ns()
     let evs: Vec<Event> = if path.len() > 0u64 {
-        let text: str = read_text_soft(path.clone())
+        let text: str = read_text_soft(path.clone()) ?? ""
         let list: Vec<Event> = Vec.new<Event>()
         for line in text.lines() {
             let t: str = line.trim()
             if t.len() == 0u64 { continue }
-            let dec: Option<EventIn> = try { .Some(std.json.decode<EventIn>(t.clone())?) } catch { _ => .None }
+            let dec: Option<EventIn> = try { .Some(std.json.decode<EventIn>(t.clone())?) } catch { std.json.Bad { .. } => .None }
             match dec {
                 .Some(ei) => list.push(event_from_in(ei)),
                 .None => ()
@@ -478,13 +527,13 @@ priv fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Host } {
         for _ in 0..reps {
             let t0: u64 = std.perf.now_ns()
             if qi == 0u64 || qi == 1u64 || qi == 2u64 {
-                count = st.count(q.clone())
+                count = st.count(q)
             } else if qi == 3u64 {
-                let a: Agg = st.agg(q.clone())
+                let a: Agg = st.agg(q)
                 count = a.count
                 value = a.p95_ms.to_u64()
             } else {
-                let gs: Vec<Group> = st.group_by(q.clone(), 1u8)
+                let gs: Vec<Group> = st.group_by(q, 1u8)
                 let tot: u64 = 0u64
                 for g in gs { tot += g.agg.count }
                 count = tot

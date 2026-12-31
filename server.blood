@@ -131,7 +131,7 @@ fn query_from_in(qi: QueryIn) -> Query {
     q.levels_max = qi.levels_max ?? LEVEL_MAX
     q.text = match qi.text {
         .Some(t) => t.clone(),
-        .None => "".clone()
+        .None => ""
     }
     q.min_latency = qi.min_latency ?? 0u32
     let lim: u64 = qi.limit ?? 50u64
@@ -194,7 +194,7 @@ fn handle_ingest(
     let events: Vec<Event> = Vec.new<Event>()
     let first: u8 = std.text.byte(t, 0u64)
     if first == 91u8 {
-        let decoded: Option<Vec<EventIn>> = try { .Some(std.json.decode<Vec<EventIn>>(t.clone())?) } catch { _ => .None }
+        let decoded: Option<Vec<EventIn>> = try { .Some(std.json.decode<Vec<EventIn>>(t.clone())?) } catch { std.json.Bad { .. } => .None }
         match decoded {
             .Some(list) => {
                 for ei in list { events.push(event_from_in(ei)) }
@@ -206,7 +206,7 @@ fn handle_ingest(
         for line in t.lines() {
             let l: str = line.trim()
             if l.len() == 0u64 { continue }
-            let dec: Option<EventIn> = try { .Some(std.json.decode<EventIn>(l.clone())?) } catch { _ => .None }
+            let dec: Option<EventIn> = try { .Some(std.json.decode<EventIn>(l.clone())?) } catch { std.json.Bad { .. } => .None }
             match dec {
                 .Some(ei) => events.push(event_from_in(ei)),
                 .None => bad = true
@@ -239,7 +239,7 @@ fn handle_ingest(
 
 fn handle_query(state: std.sync.Shared<std.sync.Mutex<Store>>, body: [u8]) -> http.Response {
     let qi: QueryIn = std.json.decode_bytes<QueryIn>(body) catch {
-        _ => return http.Response.error_json(400, "invalid_json", "body must be a query object")
+        std.json.Bad { .. } => return http.Response.error_json(400, "invalid_json", "body must be a query object")
     }
     let q: Query = query_from_in(qi)
     if q.to_ms > 0u64 && q.from_ms > q.to_ms {
@@ -258,11 +258,11 @@ fn handle_query(state: std.sync.Shared<std.sync.Mutex<Store>>, body: [u8]) -> ht
 
 fn handle_agg(state: std.sync.Shared<std.sync.Mutex<Store>>, body: [u8]) -> http.Response {
     let qi: QueryIn = std.json.decode_bytes<QueryIn>(body) catch {
-        _ => return http.Response.error_json(400, "invalid_json", "body must be a query object with group_by")
+        std.json.Bad { .. } => return http.Response.error_json(400, "invalid_json", "body must be a query object with group_by")
     }
     let by: str = match qi.group_by {
         .Some(g) => g.clone(),
-        .None => "service".clone()
+        .None => "service"
     }
     let mode: u8 = if by == "service" {
         1u8
@@ -296,7 +296,7 @@ fn handle_agg(state: std.sync.Shared<std.sync.Mutex<Store>>, body: [u8]) -> http
 
 fn handle_histogram(state: std.sync.Shared<std.sync.Mutex<Store>>, body: [u8]) -> http.Response {
     let qi: QueryIn = std.json.decode_bytes<QueryIn>(body) catch {
-        _ => return http.Response.error_json(400, "invalid_json", "body must be a query object with bucket_ms")
+        std.json.Bad { .. } => return http.Response.error_json(400, "invalid_json", "body must be a query object with bucket_ms")
     }
     let raw_bucket: u64 = qi.bucket_ms ?? 60000u64
     let bucket_ms: u64 = if raw_bucket == 0u64 { 60000u64 } else if raw_bucket > 86400000u64 { 86400000u64 } else { raw_bucket }
@@ -323,13 +323,11 @@ fn dispatch(
         0u32 => http.Response.text(200, INDEX_HTML.clone()).with_content_type("text/html; charset=utf-8"),
         1u32 => {
             let events: u64 = std.sync.Shared.with_mutex(state, { s => s.events })
-            http.Response.json(200, HealthOut { ok: true, service: "bloodobserve".clone(), events, version: SERVER_VERSION.clone() })
+            http.Response.json(200, HealthOut { ok: true, service: "bloodobserve", events, version: SERVER_VERSION.clone() })
         }
         2u32 => {
             let st: StoreStats = std.sync.Shared.with_mutex(state, { s => s.stats() })
             let allq: Query = Query.all()
-            let allq_lim: Query = Query.all()
-            allq_lim.limit = 1u64
             let a: Agg = std.sync.Shared.with_mutex(state, { s => s.agg(allq) })
             let errq: Query = Query.all()
             errq.levels_min = LEVEL_ERROR

@@ -28,6 +28,7 @@ pub fn Query.all() -> Query {
 }
 
 /// Exact latency aggregation over matched rows.
+@derive(Copy)
 pub struct Agg {
     pub count: u64,
     pub sum_ms: u64,
@@ -48,6 +49,7 @@ pub struct Group {
     pub agg: Agg,
 }
 
+@derive(Copy)
 pub struct Bucket {
     pub start_ms: u64,
     pub count: u64,

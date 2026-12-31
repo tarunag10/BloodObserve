@@ -47,7 +47,7 @@ test "term-index candidate pruning equals brute force on a 4000-event corpus" {
         Query { from_ms: 0u64, to_ms: 0u64, services: Vec.new<str>(), levels_min: 0u8, levels_max: 5u8, text: "", min_latency: 20u32, limit: 50u64 },
     ]
     for q in base {
-        let want: u64 = brute_count(evs.clone(), q.clone())
+        let want: u64 = brute_count(evs, q.clone())
         let got: u64 = s.count(q.clone())
         assert got == want
         let res: QueryResult = s.query(q.clone())
@@ -72,7 +72,7 @@ test "service, level and time-range filters equal brute force" {
         Query { from_ms: mid_ms, to_ms: mid_ms + 2000u64, services: Vec.new<str>(), levels_min: 0u8, levels_max: 5u8, text: "cache", min_latency: 0u32, limit: 5u64 },
     ]
     for q in queries {
-        let want: u64 = brute_count(evs.clone(), q.clone())
+        let want: u64 = brute_count(evs, q.clone())
         assert s.count(q.clone()) == want
         let a: Agg = s.agg(q.clone())
         assert a.count == want

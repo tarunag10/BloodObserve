@@ -436,11 +436,11 @@ test "block encode compresses repetitive events" {
         evs.push(Event {
             ts_ns: 1700000000000000000u64 + i * 25000000u64,
             level: 2u8,
-            service: "api".clone(),
-            message: "request completed status ok".clone(),
+            service: "api",
+            message: "request completed status ok",
             latency_ms: 12u32,
             status: 200u16,
-            attrs: "".clone(),
+            attrs: "",
         })
     }
     let enc: EncodedBlock = encode_block(evs.view_of())

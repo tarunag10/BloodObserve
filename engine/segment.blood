@@ -1,6 +1,7 @@
 namespace blood_observe
 
 /// Per-block metadata from the segment footer: byte range, event count and ts bounds.
+@derive(Copy)
 pub struct BlockMeta {
     pub offset: u64,
     pub len: u32,
@@ -246,11 +247,11 @@ test "segment footer round trips block table and term index" {
         evs.push(Event {
             ts_ns: 1700000000000000000u64 + i * 5000000u64,
             level: 2u8,
-            service: if i % 2u64 == 0u64 { "api".clone() } else { "auth".clone() },
-            message: if i % 4u64 == 0u64 { "db timeout retry".clone() } else { "request ok".clone() },
+            service: if i % 2u64 == 0u64 { "api" } else { "auth" },
+            message: if i % 4u64 == 0u64 { "db timeout retry" } else { "request ok" },
             latency_ms: 10u32 + i.to_u32(),
             status: 200u16,
-            attrs: "".clone(),
+            attrs: "",
         })
     }
     let enc: EncodedBlock = encode_block(evs.view_of())
