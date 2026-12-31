@@ -1,14 +1,7 @@
 namespace blood_observe
 
-pub fn main() -> u8 needs { std.sys.Stdio } {
-    try {
-        let text = std.sys.Stdio.read_all_bytes(MAX_INPUT_BYTES + 1)?.to_str()?
-        let output = process_json(text)?
-        std.sys.Stdio.write_out(output)?
-        0
-    } catch {
-        std.sys.IoError { .. } => 1,
-        std.Malformed { .. } => 2,
-        std.json.Bad { .. } => 2,
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        0u8
     }
 }

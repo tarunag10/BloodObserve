@@ -1,0 +1,273 @@
+namespace blood_observe
+
+/// Per-block metadata from the segment footer: byte range, event count and ts bounds.
+pub struct BlockMeta {
+    pub offset: u64,
+    pub len: u32,
+    pub count: u32,
+    pub min_ts: u64,
+    pub max_ts: u64,
+}
+
+/// One entry of the segment term index: the sorted term and the blocks (ascending ids) that
+/// contain it. This is the segment-level inverted index used for candidate pruning.
+pub struct TermIndex {
+    pub term: str,
+    pub blocks: Vec<u32>,
+}
+
+/// A sealed segment: concatenated encoded blocks plus a footer holding the block table and the
+/// term dictionary -> block ids posting lists. `bytes` is the exact `seg-<id>.bos` file image.
+pub struct Segment {
+    pub id: u64,
+    pub bytes: Vec<u8>,
+    pub blocks: Vec<BlockMeta>,
+    pub terms: Vec<TermIndex>,
+    pub events: u64,
+    pub raw_bytes: u64,
+    pub encoded_bytes: u64,
+    pub min_ts: u64,
+    pub max_ts: u64,
+}
+
+/// On-disk layout of `seg-<id>.bos`:
+///   header  : magic "BOS1" (4) | version u32 = 1 | block_count u32
+///   blocks  : encoded blocks, concatenated, each self-describing and length-framed
+///   footer  : block_count u32 | events u64 | raw_bytes u64 | min_ts u64 | max_ts u64
+///             | block table (offset u64, len u32, count u32, min_ts u64, max_ts u64)*
+///             | term_count u32 | (term str, count varint, delta-varint block ids)*
+///   trailer : footer_offset u64 | footer_len u32 | magic "BOSF" (4)
+/// The trailer makes the footer directly seekable from the end of the file.
+pub fn build_segment(id: u64, blocks: [EncodedBlock]) -> Vec<u8> {
+    let _ = id
+    let nb: u64 = blocks.len()
+    let total: u64 = 12u64
+    for i in 0..nb { total += blocks[i].bytes.len() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total + nb * 40u64 + 1024u64)
+    out.push_byte(66u8)
+    out.push_byte(79u8)
+    out.push_byte(83u8)
+    out.push_byte(49u8)
+    out.push_u32_le(1u32)
+    out.push_u32_le(nb.to_u32())
+
+    let offs: Vec<u64> = Vec.with_capacity<u64>(nb)
+    let events: u64 = 0
+    let raw: u64 = 0
+    let min_ts: u64 = 18446744073709551615u64
+    let max_ts: u64 = 0
+    for i in 0..nb {
+        offs.push(out.len())
+        out.push_bytes(blocks[i].bytes.view_of())
+        events += blocks[i].count.to_u64()
+        raw += blocks[i].raw_bytes
+        if blocks[i].count > 0u32 {
+            if blocks[i].min_ts < min_ts { min_ts = blocks[i].min_ts }
+            if blocks[i].max_ts > max_ts { max_ts = blocks[i].max_ts }
+        }
+    }
+    if nb == 0u64 { min_ts = 0u64 }
+
+    let footer_off: u64 = out.len()
+    out.push_u32_le(nb.to_u32())
+    out.push_u64_le(events)
+    out.push_u64_le(raw)
+    out.push_u64_le(min_ts)
+    out.push_u64_le(max_ts)
+    for i in 0..nb {
+        out.push_u64_le(offs[i])
+        out.push_u32_le(blocks[i].bytes.len().to_u32())
+        out.push_u32_le(blocks[i].count)
+        out.push_u64_le(blocks[i].min_ts)
+        out.push_u64_le(blocks[i].max_ts)
+    }
+
+    // term dictionary -> block ids
+    let tmap: std.Map<str, u32> = std.Map.with_capacity<str, u32>(256u64)
+    let post: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(256u64)
+    for i in 0..nb {
+        for t in blocks[i].terms {
+            match tmap.index_of_opt(t.clone()) {
+                .Some(idx) => post[idx].push(i.to_u32()),
+                .None => {
+                    let id2: u64 = tmap.put(t.clone(), post.len().to_u32())
+                    let v: Vec<u32> = Vec.with_capacity<u32>(4u64)
+                    v.push(i.to_u32())
+                    post.push(v)
+                    let _ = id2
+                }
+            }
+        }
+    }
+    let keys: Vec<str> = tmap.keys()
+    keys.sort_unstable()
+    out.push_u32_le(keys.len().to_u32())
+    for k in 0..keys.len() {
+        let term: str = keys[k].clone()
+        push_str(mut out, term.clone())
+        let idx: u64 = tmap.index_of_opt(term) ?? 0u64
+        let ids: Vec<u32> = post[idx]
+        push_varint(mut out, ids.len())
+        let prev: u32 = 0
+        for j in 0..ids.len() {
+            if j == 0u64 {
+                push_varint(mut out, ids[j].to_u64())
+            } else {
+                push_varint(mut out, (ids[j] - prev).to_u64())
+            }
+            prev = ids[j]
+        }
+    }
+    let footer_len: u64 = out.len() - footer_off
+    out.push_u64_le(footer_off)
+    out.push_u32_le(footer_len.to_u32())
+    out.push_byte(66u8)
+    out.push_byte(79u8)
+    out.push_byte(83u8)
+    out.push_byte(70u8)
+    out.into_vec()
+}
+
+/// Parses a segment file image; reads only the header, trailer, footer and term index (blocks
+/// stay encoded in `bytes` and are decoded on demand).
+pub fn Segment.decode(id: u64, move bytes: Vec<u8>) -> Option<Segment> {
+    let n: u64 = bytes.len()
+    if n < 28u64 { return .None }
+    let raw: [u8] = bytes.view_of()
+    if raw[0] != 66u8 || raw[1] != 79u8 || raw[2] != 83u8 || raw[3] != 49u8 { return .None }
+    let tr: u64 = n - 16u64
+    let trd: std.bytes.Reader = std.bytes.Reader.new(raw[tr..n])
+    let footer_off: u64 = trd.u64_le() ?? return .None
+    let footer_len: u32 = trd.u32_le() ?? return .None
+    let m0: u8 = trd.u8() ?? return .None
+    let m1: u8 = trd.u8() ?? return .None
+    let m2: u8 = trd.u8() ?? return .None
+    let m3: u8 = trd.u8() ?? return .None
+    if m0 != 66u8 || m1 != 79u8 || m2 != 83u8 || m3 != 70u8 { return .None }
+    let fe: u64 = footer_off + footer_len.to_u64()
+    if footer_off > tr || fe > tr { return .None }
+    let fr: std.bytes.Reader = std.bytes.Reader.new(raw[footer_off..fe])
+    let nb: u32 = fr.u32_le() ?? return .None
+    if nb.to_u64() > 100_000u64 { return .None }
+    let events: u64 = fr.u64_le() ?? return .None
+    let raw_bytes: u64 = fr.u64_le() ?? return .None
+    let min_ts: u64 = fr.u64_le() ?? return .None
+    let max_ts: u64 = fr.u64_le() ?? return .None
+    let blocks: Vec<BlockMeta> = Vec.with_capacity<BlockMeta>(nb.to_u64())
+    for _ in 0..nb {
+        let off: u64 = fr.u64_le() ?? return .None
+        let len: u32 = fr.u32_le() ?? return .None
+        let cnt: u32 = fr.u32_le() ?? return .None
+        let bmin: u64 = fr.u64_le() ?? return .None
+        let bmax: u64 = fr.u64_le() ?? return .None
+        if off + len.to_u64() > footer_off { return .None }
+        blocks.push(BlockMeta { offset: off, len, count: cnt, min_ts: bmin, max_ts: bmax })
+    }
+    let nt: u32 = fr.u32_le() ?? return .None
+    if nt.to_u64() > 1_000_000u64 { return .None }
+    let terms: Vec<TermIndex> = Vec.with_capacity<TermIndex>(nt.to_u64())
+    for _ in 0..nt {
+        let term: str = read_str(mut fr, 256u64) ?? return .None
+        let nids: u64 = read_varint(mut fr) ?? return .None
+        if nids > nb.to_u64() { return .None }
+        let ids: Vec<u32> = Vec.with_capacity<u32>(nids)
+        let prev: u32 = 0
+        for j in 0..nids {
+            let d: u64 = read_varint(mut fr) ?? return .None
+            let v: u32 = if j == 0u64 { d.to_u32() } else { prev + d.to_u32() }
+            if v >= nb { return .None }
+            ids.push(v)
+            prev = v
+        }
+        terms.push(TermIndex { term, blocks: ids })
+    }
+    .Some(Segment {
+        id,
+        bytes,
+        blocks,
+        terms,
+        events,
+        raw_bytes,
+        encoded_bytes: n,
+        min_ts,
+        max_ts,
+    })
+}
+
+/// Byte slice of block `i` inside the segment file image.
+pub fn Segment.block_slice(s: Segment, i: u64) -> Option<[u8]> {
+    if i >= s.blocks.len() { return .None }
+    let bm: BlockMeta = s.blocks[i]
+    let raw: [u8] = s.bytes.view_of()
+    let end: u64 = bm.offset + bm.len.to_u64()
+    if end > raw.len() { return .None }
+    .Some(raw[bm.offset..end])
+}
+
+/// Binary search in the sorted segment term index; `.None` when the term is absent.
+pub fn Segment.find_term(s: Segment, term: str) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = s.terms.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if std.text.cmp(s.terms[mid].term, term) == .Less { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo < s.terms.len() && std.text.cmp(s.terms[lo].term, term) == .Equal {
+        return .Some(lo)
+    }
+    .None
+}
+
+/// True when block `block_id` contains `term` according to the segment term index.
+pub fn Segment.block_has_term(s: Segment, term: str, block_id: u64) -> bool {
+    match s.find_term(term) {
+        .Some(at) => {
+            let ids: Vec<u32> = s.terms[at].blocks
+            let lo: u64 = lower_u32(ids.view_of(), block_id.to_u32())
+            lo < ids.len() && ids[lo].to_u64() == block_id
+        }
+        .None => false,
+    }
+}
+
+fn lower_u32(ids: [u32], x: u32) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = ids.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if ids[mid] < x { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+test "segment footer round trips block table and term index" {
+    let evs: Vec<Event> = Vec.with_capacity<Event>(16u64)
+    for i in 0..16u64 {
+        evs.push(Event {
+            ts_ns: 1700000000000000000u64 + i * 5000000u64,
+            level: 2u8,
+            service: if i % 2u64 == 0u64 { "api".clone() } else { "auth".clone() },
+            message: if i % 4u64 == 0u64 { "db timeout retry".clone() } else { "request ok".clone() },
+            latency_ms: 10u32 + i.to_u32(),
+            status: 200u16,
+            attrs: "".clone(),
+        })
+    }
+    let enc: EncodedBlock = encode_block(evs.view_of())
+    let blocks: Vec<EncodedBlock> = Vec.with_capacity<EncodedBlock>(1u64)
+    blocks.push(enc)
+    let bytes: Vec<u8> = build_segment(7u64, blocks.view_of())
+    let seg: Segment = Segment.decode(7u64, move bytes) ?? Segment { id: 0u64, bytes: Vec.new<u8>(), blocks: Vec.new<BlockMeta>(), terms: Vec.new<TermIndex>(), events: 0u64, raw_bytes: 0u64, encoded_bytes: 0u64, min_ts: 0u64, max_ts: 0u64 }
+    assert seg.id == 7u64
+    assert seg.blocks.len() == 1u64
+    assert seg.events == 16u64
+    assert seg.blocks[0].min_ts == 1700000000000000000u64
+    assert seg.max_ts == 1700000000000000000u64 + 15u64 * 5000000u64
+    assert seg.terms.len() >= 4u64
+    assert seg.block_has_term("timeout", 0u64)
+    assert seg.block_has_term("db", 0u64)
+    assert !seg.block_has_term("absent", 0u64)
+    let blk: [u8] = seg.block_slice(0u64) ?? Vec.new<u8>().view_of()
+    let light: LightBlock = decode_light(blk) ?? LightBlock { count: 0u64, ts: Vec.new<u64>(), levels: Vec.new<u8>(), latency: Vec.new<u32>(), service_ids: Vec.new<u32>(), services: Vec.new<str>(), terms: Vec.new<TermPostings>() }
+    assert light.count == 16u64
+}

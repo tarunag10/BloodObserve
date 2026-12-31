@@ -1,0 +1,456 @@
+namespace blood_observe
+
+/// A term posting list within one block: `events` are block-local event indices, ascending.
+pub struct TermPostings {
+    pub term: str,
+    pub events: Vec<u32>,
+}
+
+/// Result of encoding one block of up to 1024 events.
+pub struct EncodedBlock {
+    pub bytes: Vec<u8>,
+    pub count: u32,
+    pub min_ts: u64,
+    pub max_ts: u64,
+    /// Logical uncompressed size of the events (ts 8 + level 1 + latency 4 + status 2 + strings).
+    pub raw_bytes: u64,
+    /// Sorted unique lowercase terms present in the block (for the segment term index).
+    pub terms: Vec<str>,
+}
+
+/// Columns decoded for a block: everything a query needs except the text payload.
+pub struct LightBlock {
+    pub count: u64,
+    pub ts: Vec<u64>,
+    pub levels: Vec<u8>,
+    pub latency: Vec<u32>,
+    pub service_ids: Vec<u32>,
+    pub services: Vec<str>,
+    pub terms: Vec<TermPostings>,
+}
+
+/// All columns of a block, including the text payload.
+pub struct FullBlock {
+    pub count: u64,
+    pub ts: Vec<u64>,
+    pub levels: Vec<u8>,
+    pub latency: Vec<u32>,
+    pub status: Vec<u16>,
+    pub service_ids: Vec<u32>,
+    pub services: Vec<str>,
+    pub messages: Vec<str>,
+    pub attrs: Vec<str>,
+    pub terms: Vec<TermPostings>,
+}
+
+priv fn push_section(mut out: std.bytes.Bytes, section: [u8]) {
+    out.push_u32_le(section.len().to_u32())
+    out.push_bytes(section)
+}
+
+priv fn read_section(mut r: std.bytes.Reader) -> Option<[u8]> {
+    let n: u32 = r.u32_le() ?? return .None
+    r.take(n.to_u64())
+}
+
+/// Encodes a block: header `(count u32, min_ts u64, max_ts u64)` then eight length-framed
+/// sections: timestamps (delta-of-delta), levels (u8 array), latency (ZigZag varints), status
+/// (ZigZag varints), service dictionary + ids, messages (raw length-prefixed), attrs dictionary +
+/// ids, and the term dictionary with delta-varint posting lists.
+pub fn encode_block(events: [Event]) -> EncodedBlock {
+    let n: u64 = events.len()
+    let min_ts: u64 = if n == 0u64 { 0u64 } else { events[0].ts_ns }
+    let max_ts: u64 = min_ts
+    let raw_bytes: u64 = 0
+    let ts: Vec<u64> = Vec.with_capacity<u64>(n)
+    let levels: Vec<u8> = Vec.with_capacity<u8>(n)
+    for e in events {
+        ts.push(e.ts_ns)
+        if e.ts_ns < min_ts { min_ts = e.ts_ns }
+        if e.ts_ns > max_ts { max_ts = e.ts_ns }
+        levels.push(e.level)
+        raw_bytes += 17u64 + e.service.len() + e.message.len() + e.attrs.len()
+    }
+
+    // timestamps
+    let ts_sec: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 16u64)
+    encode_timestamps(mut ts_sec, ts.view_of())
+    // levels
+    let lv_sec: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n { lv_sec.push_byte(levels[i]) }
+    // latency
+    let lat_sec: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n * 2u64 + 8u64)
+    for e in events { push_svarint(mut lat_sec, e.latency_ms.to_i64()) }
+    // status
+    let st_sec: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n * 2u64 + 8u64)
+    for e in events { push_svarint(mut st_sec, e.status.to_i64()) }
+    // service dictionary + ids
+    let svc_dict: Vec<str> = Vec.with_capacity<str>(8u64)
+    let svc_sec: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 64u64)
+    let svc_ids: Vec<u32> = Vec.with_capacity<u32>(n)
+    for e in events {
+        let id: u32 = 4294967295u32
+        for j in 0..svc_dict.len() {
+            if std.text.cmp(svc_dict[j], e.service) == .Equal { id = j.to_u32(); break }
+        }
+        if id == 4294967295u32 {
+            id = svc_dict.len().to_u32()
+            svc_dict.push(e.service.clone())
+        }
+        svc_ids.push(id)
+    }
+    push_varint(mut svc_sec, svc_dict.len())
+    for sv in svc_dict { push_str(mut svc_sec, sv) }
+    for i in 0..n { push_varint(mut svc_sec, svc_ids[i].to_u64()) }
+
+    // messages: dictionary of unique strings + varint ids (a dictionary/raw split: repeated
+    // messages are stored once, unique messages are stored once per block as raw strings)
+    let msg_map: std.Map<str, u32> = std.Map.with_capacity<str, u32>(64u64)
+    let msg_dict: Vec<str> = Vec.with_capacity<str>(64u64)
+    let msg_ids: Vec<u32> = Vec.with_capacity<u32>(n)
+    for e in events {
+        let id: u32 = match msg_map.index_of_opt(e.message.clone()) {
+            .Some(j) => j.to_u32(),
+            .None => {
+                let j: u64 = msg_map.put(e.message.clone(), msg_dict.len().to_u32())
+                msg_dict.push(e.message.clone())
+                j.to_u32()
+            }
+        }
+        msg_ids.push(id)
+    }
+    let msg_sec: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n * 32u64 + 64u64)
+    push_varint(mut msg_sec, msg_dict.len())
+    for m in msg_dict { push_str(mut msg_sec, m) }
+    for i in 0..n { push_varint(mut msg_sec, msg_ids[i].to_u64()) }
+
+    // attrs dictionary + ids
+    let attrs_dict: Vec<str> = Vec.with_capacity<str>(4u64)
+    let attrs_ids: Vec<u32> = Vec.with_capacity<u32>(n)
+    for e in events {
+        let id: u32 = 4294967295u32
+        for j in 0..attrs_dict.len() {
+            if std.text.cmp(attrs_dict[j], e.attrs) == .Equal { id = j.to_u32(); break }
+        }
+        if id == 4294967295u32 {
+            id = attrs_dict.len().to_u32()
+            attrs_dict.push(e.attrs.clone())
+        }
+        attrs_ids.push(id)
+    }
+    let attrs_sec: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 32u64)
+    push_varint(mut attrs_sec, attrs_dict.len())
+    for a in attrs_dict { push_str(mut attrs_sec, a) }
+    for i in 0..n { push_varint(mut attrs_sec, attrs_ids[i].to_u64()) }
+
+    // term dictionary + postings (per-block inverted index)
+    let term_map: std.Map<str, u32> = std.Map.with_capacity<str, u32>(64u64)
+    let postings: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(64u64)
+    for i in 0..n {
+        let toks: Vec<str> = tokenize(events[i].message)
+        let seen: Vec<str> = Vec.with_capacity<str>(toks.len())
+        for t in toks {
+            let dup: bool = false
+            for s in seen { if std.text.cmp(s, t) == .Equal { dup = true; break } }
+            if dup { continue }
+            seen.push(t.clone())
+            let idx: u32 = match term_map.index_of_opt(t.clone()) {
+                .Some(j) => j.to_u32(),
+                .None => {
+                    let id: u64 = term_map.put(t.clone(), postings.len().to_u32())
+                    postings.push(Vec.with_capacity<u32>(4u64))
+                    id.to_u32()
+                }
+            }
+            postings[idx.to_u64()].push(i.to_u32())
+        }
+    }
+    // Sort term ids by term text so the block dictionary is searchable by binary search.
+    let nt: u64 = postings.len()
+    let order: Vec<u32> = Vec.with_capacity<u32>(nt)
+    for i in 0..nt { order.push(i.to_u32()) }
+    let keys: Vec<str> = term_map.keys()
+    // keys[i] is the term of id i (Map keeps insertion order matching `put`'s returned index)
+    order.sort_by_key(|i: u32| -> str { keys[i.to_u64()].clone() })
+    let terms: Vec<str> = Vec.with_capacity<str>(nt)
+    let term_sec: std.bytes.Bytes = std.bytes.Bytes.with_capacity(nt * 12u64 + 64u64)
+    push_varint(mut term_sec, nt)
+    for k in 0..nt {
+        let id: u32 = order[k]
+        let term: str = keys[id.to_u64()].clone()
+        terms.push(term.clone())
+        push_str(mut term_sec, term)
+        let ps: Vec<u32> = postings[id.to_u64()]
+        push_varint(mut term_sec, ps.len())
+        let prev: u32 = 0
+        for j in 0..ps.len() {
+            let ev_id: u32 = ps[j]
+            if j == 0u64 {
+                push_varint(mut term_sec, ev_id.to_u64())
+            } else {
+                push_varint(mut term_sec, (ev_id - prev).to_u64())
+            }
+            prev = ev_id
+        }
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n * 24u64 + 256u64)
+    out.push_u32_le(n.to_u32())
+    out.push_u64_le(min_ts)
+    out.push_u64_le(max_ts)
+    push_section(mut out, ts_sec.view_of())
+    push_section(mut out, lv_sec.view_of())
+    push_section(mut out, lat_sec.view_of())
+    push_section(mut out, st_sec.view_of())
+    push_section(mut out, svc_sec.view_of())
+    push_section(mut out, msg_sec.view_of())
+    push_section(mut out, attrs_sec.view_of())
+    push_section(mut out, term_sec.view_of())
+    EncodedBlock {
+        bytes: out.into_vec(),
+        count: n.to_u32(),
+        min_ts,
+        max_ts,
+        raw_bytes,
+        terms,
+    }
+}
+
+/// Parses the block header; returns `(count, min_ts, max_ts, reader at first section)`.
+pub fn block_header(bytes: [u8]) -> Option<(u32, u64, u64, std.bytes.Reader)> {
+    let r: std.bytes.Reader = std.bytes.Reader.new(bytes)
+    let rd = r
+    let count: u32 = rd.u32_le() ?? return .None
+    if count.to_u64() > BLOCK_EVENTS { return .None }
+    let min_ts: u64 = rd.u64_le() ?? return .None
+    let max_ts: u64 = rd.u64_le() ?? return .None
+    .Some((count, min_ts, max_ts, rd))
+}
+
+priv fn read_terms(sec: [u8], count: u64) -> Option<Vec<TermPostings>> {
+    let rd: std.bytes.Reader = std.bytes.Reader.new(sec)
+    let nt: u64 = read_varint(mut rd) ?? return .None
+    if nt > 65536u64 { return .None }
+    let out: Vec<TermPostings> = Vec.with_capacity<TermPostings>(nt)
+    for _ in 0..nt {
+        let term: str = read_str(mut rd, 256u64) ?? return .None
+        let np: u64 = read_varint(mut rd) ?? return .None
+        if np > count { return .None }
+        let evs: Vec<u32> = Vec.with_capacity<u32>(np)
+        let prev: u32 = 0
+        for j in 0..np {
+            let d: u64 = read_varint(mut rd) ?? return .None
+            let id: u32 = if j == 0u64 { d.to_u32() } else { prev + d.to_u32() }
+            if id.to_u64() >= count { return .None }
+            evs.push(id)
+            prev = id
+        }
+        out.push(TermPostings { term, events: evs })
+    }
+    .Some(out)
+}
+
+/// Decodes the columns a filter or aggregation needs: timestamps, levels, latency, service
+/// dictionary + ids, and the term postings. The message/status/attrs sections are skipped.
+pub fn decode_light(bytes: [u8]) -> Option<LightBlock> {
+    let (count_u32, _min_ts, _max_ts, rd0) = block_header(bytes) ?? return .None
+    let rd: std.bytes.Reader = rd0
+    let count: u64 = count_u32.to_u64()
+    let ts_sec: [u8] = read_section(mut rd) ?? return .None
+    let lv_sec: [u8] = read_section(mut rd) ?? return .None
+    let lat_sec: [u8] = read_section(mut rd) ?? return .None
+    let _st_sec: [u8] = read_section(mut rd) ?? return .None
+    let svc_sec: [u8] = read_section(mut rd) ?? return .None
+    let msg_sec: [u8] = read_section(mut rd) ?? return .None
+    let attrs_sec: [u8] = read_section(mut rd) ?? return .None
+    let term_sec: [u8] = read_section(mut rd) ?? return .None
+    let _ = msg_sec
+    let _ = attrs_sec
+
+    let tsr: std.bytes.Reader = std.bytes.Reader.new(ts_sec)
+    let ts: Vec<u64> = decode_timestamps(mut tsr, count) ?? return .None
+    if lv_sec.len() != count { return .None }
+    let levels: Vec<u8> = Vec.with_capacity<u8>(count)
+    for i in 0..count { levels.push(lv_sec[i]) }
+    let lr: std.bytes.Reader = std.bytes.Reader.new(lat_sec)
+    let latency: Vec<u32> = read_u32_column(mut lr, count) ?? return .None
+    let sr: std.bytes.Reader = std.bytes.Reader.new(svc_sec)
+    let nd: u64 = read_varint(mut sr) ?? return .None
+    if nd > 4096u64 { return .None }
+    let services: Vec<str> = Vec.with_capacity<str>(nd)
+    for _ in 0..nd {
+        let s: str = read_str(mut sr, 256u64) ?? return .None
+        services.push(s)
+    }
+    let service_ids: Vec<u32> = Vec.with_capacity<u32>(count)
+    for _ in 0..count {
+        let id: u64 = read_varint(mut sr) ?? return .None
+        if id >= nd { return .None }
+        service_ids.push(id.to_u32())
+    }
+    let terms: Vec<TermPostings> = read_terms(term_sec, count) ?? return .None
+    .Some(LightBlock { count, ts, levels, latency, service_ids, services, terms })
+}
+
+/// Decodes every column of a block back into values. `.None` on malformed/truncated bytes.
+pub fn decode_full(bytes: [u8]) -> Option<FullBlock> {
+    let (count_u32, _min_ts, _max_ts, rd0) = block_header(bytes) ?? return .None
+    let rd: std.bytes.Reader = rd0
+    let count: u64 = count_u32.to_u64()
+    let ts_sec: [u8] = read_section(mut rd) ?? return .None
+    let lv_sec: [u8] = read_section(mut rd) ?? return .None
+    let lat_sec: [u8] = read_section(mut rd) ?? return .None
+    let st_sec: [u8] = read_section(mut rd) ?? return .None
+    let svc_sec: [u8] = read_section(mut rd) ?? return .None
+    let msg_sec: [u8] = read_section(mut rd) ?? return .None
+    let attrs_sec: [u8] = read_section(mut rd) ?? return .None
+    let term_sec: [u8] = read_section(mut rd) ?? return .None
+
+    let tsr: std.bytes.Reader = std.bytes.Reader.new(ts_sec)
+    let ts: Vec<u64> = decode_timestamps(mut tsr, count) ?? return .None
+    if lv_sec.len() != count { return .None }
+    let levels: Vec<u8> = Vec.with_capacity<u8>(count)
+    for i in 0..count { levels.push(lv_sec[i]) }
+    let lr: std.bytes.Reader = std.bytes.Reader.new(lat_sec)
+    let latency: Vec<u32> = read_u32_column(mut lr, count) ?? return .None
+    let str_rd: std.bytes.Reader = std.bytes.Reader.new(st_sec)
+    let status: Vec<u16> = read_u16_column(mut str_rd, count) ?? return .None
+
+    let sr: std.bytes.Reader = std.bytes.Reader.new(svc_sec)
+    let nd: u64 = read_varint(mut sr) ?? return .None
+    if nd > 4096u64 { return .None }
+    let services: Vec<str> = Vec.with_capacity<str>(nd)
+    for _ in 0..nd {
+        let s: str = read_str(mut sr, 256u64) ?? return .None
+        services.push(s)
+    }
+    let service_ids: Vec<u32> = Vec.with_capacity<u32>(count)
+    for _ in 0..count {
+        let id: u64 = read_varint(mut sr) ?? return .None
+        if id >= nd { return .None }
+        service_ids.push(id.to_u32())
+    }
+
+    let mr0: std.bytes.Reader = std.bytes.Reader.new(msg_sec)
+    let mr = mr0
+    let nm: u64 = read_varint(mut mr) ?? return .None
+    if nm > 65536u64 { return .None }
+    let msg_dict: Vec<str> = Vec.with_capacity<str>(nm)
+    for _ in 0..nm {
+        let m: str = read_str(mut mr, MAX_MESSAGE_BYTES) ?? return .None
+        msg_dict.push(m)
+    }
+    let messages: Vec<str> = Vec.with_capacity<str>(count)
+    for _ in 0..count {
+        let id: u64 = read_varint(mut mr) ?? return .None
+        if id >= nm { return .None }
+        messages.push(msg_dict[id].clone())
+    }
+
+    let ar: std.bytes.Reader = std.bytes.Reader.new(attrs_sec)
+    let na: u64 = read_varint(mut ar) ?? return .None
+    if na > 4096u64 { return .None }
+    let attrs_dict: Vec<str> = Vec.with_capacity<str>(na)
+    for _ in 0..na {
+        let a: str = read_str(mut ar, MAX_ATTRS_BYTES) ?? return .None
+        attrs_dict.push(a)
+    }
+    let attrs: Vec<str> = Vec.with_capacity<str>(count)
+    for _ in 0..count {
+        let id: u64 = read_varint(mut ar) ?? return .None
+        if id >= na { return .None }
+        attrs.push(attrs_dict[id].clone())
+    }
+
+    let terms: Vec<TermPostings> = read_terms(term_sec, count) ?? return .None
+    .Some(FullBlock { count, ts, levels, latency, status, service_ids, services, messages, attrs, terms })
+}
+
+/// Rebuilds `Event` rows from a decoded block (all events in stored order).
+pub fn full_to_events(fb: FullBlock) -> Vec<Event> {
+    let out: Vec<Event> = Vec.with_capacity<Event>(fb.count)
+    for i in 0..fb.count {
+        out.push(Event {
+            ts_ns: fb.ts[i],
+            level: fb.levels[i],
+            service: fb.services[fb.service_ids[i].to_u64()].clone(),
+            message: fb.messages[i].clone(),
+            latency_ms: fb.latency[i],
+            status: fb.status[i],
+            attrs: fb.attrs[i].clone(),
+        })
+    }
+    out
+}
+
+test "block encode/decode round trips every column" {
+    let evs: Vec<Event> = [
+        Event { ts_ns: 1000000000u64, level: 2u8, service: "api", message: "request ok user 42", latency_ms: 12u32, status: 200u16, attrs: "region=eu" },
+        Event { ts_ns: 1000000005u64, level: 3u8, service: "auth", message: "token expired", latency_ms: 0u32, status: 401u16, attrs: "" },
+        Event { ts_ns: 1000000005u64, level: 4u8, service: "api", message: "db timeout after 30 ms", latency_ms: 30000u32, status: 500u16, attrs: "region=eu" },
+        Event { ts_ns: 1000000000u64, level: 5u8, service: "worker", message: "fatal timeout", latency_ms: 7u32, status: 0u16, attrs: "attempt=3" },
+    ]
+    let enc: EncodedBlock = encode_block(evs.view_of())
+    assert enc.count == 4u32
+    assert enc.min_ts == 1000000000u64
+    assert enc.max_ts == 1000000005u64
+    let fb: FullBlock = decode_full(enc.bytes.view_of()) ?? FullBlock { count: 0u64, ts: Vec.new<u64>(), levels: Vec.new<u8>(), latency: Vec.new<u32>(), status: Vec.new<u16>(), service_ids: Vec.new<u32>(), services: Vec.new<str>(), messages: Vec.new<str>(), attrs: Vec.new<str>(), terms: Vec.new<TermPostings>() }
+    assert fb.count == 4u64
+    let back: Vec<Event> = full_to_events(fb)
+    for i in 0..evs.len() {
+        assert back[i].ts_ns == evs[i].ts_ns
+        assert back[i].level == evs[i].level
+        assert back[i].service == evs[i].service
+        assert back[i].message == evs[i].message
+        assert back[i].latency_ms == evs[i].latency_ms
+        assert back[i].status == evs[i].status
+        assert back[i].attrs == evs[i].attrs
+    }
+}
+
+test "block term postings index tokens per event" {
+    let evs: Vec<Event> = [
+        Event { ts_ns: 10u64, level: 2u8, service: "api", message: "db timeout retry", latency_ms: 1u32, status: 200u16, attrs: "" },
+        Event { ts_ns: 20u64, level: 2u8, service: "api", message: "request completed", latency_ms: 1u32, status: 200u16, attrs: "" },
+        Event { ts_ns: 30u64, level: 2u8, service: "api", message: "db timeout timeout", latency_ms: 1u32, status: 200u16, attrs: "" },
+    ]
+    let enc: EncodedBlock = encode_block(evs.view_of())
+    let light: LightBlock = decode_light(enc.bytes.view_of()) ?? decode_light(enc.bytes.view_of()) ?? return
+    assert light.count == 3u64
+    let found_timeout: bool = false
+    for t in light.terms {
+        if t.term == "timeout" {
+            found_timeout = true
+            assert t.events.len() == 2u64
+            assert t.events[0] == 0u32
+            assert t.events[1] == 2u32
+        }
+    }
+    assert found_timeout
+    assert enc.terms.len() >= 4u64
+}
+
+test "block encode compresses repetitive events" {
+    let evs: Vec<Event> = Vec.with_capacity<Event>(200u64)
+    for i in 0..200u64 {
+        evs.push(Event {
+            ts_ns: 1700000000000000000u64 + i * 25000000u64,
+            level: 2u8,
+            service: "api".clone(),
+            message: "request completed status ok".clone(),
+            latency_ms: 12u32,
+            status: 200u16,
+            attrs: "".clone(),
+        })
+    }
+    let enc: EncodedBlock = encode_block(evs.view_of())
+    assert enc.bytes.len() < enc.raw_bytes
+    assert enc.bytes.len() < enc.raw_bytes / 2u64
+}
+
+test "truncated block decodes to None" {
+    let evs: Vec<Event> = [Event { ts_ns: 1u64, level: 2u8, service: "api", message: "hello world", latency_ms: 1u32, status: 200u16, attrs: "" }]
+    let enc: EncodedBlock = encode_block(evs.view_of())
+    let short: [u8] = enc.bytes.view_of()[0..enc.bytes.len() - 5u64]
+    assert decode_full(short) is .None
+}

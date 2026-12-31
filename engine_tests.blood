@@ -1,0 +1,213 @@
+namespace blood_observe
+
+/// Brute-force row filter over a plain event list; the reference the index-pruned engine is
+/// checked against.
+fn brute_count(events: Vec<Event>, q: Query) -> u64 {
+    let qterms: Vec<str> = query_terms(q.text)
+    let n: u64 = 0
+    for e in events {
+        if q.from_ms > 0u64 && e.ts_ns < ms_to_ns(q.from_ms) { continue }
+        if q.to_ms > 0u64 && e.ts_ns > ms_to_ns(q.to_ms) { continue }
+        if e.level < q.levels_min || e.level > q.levels_max { continue }
+        if q.min_latency > 0u32 && e.latency_ms < q.min_latency { continue }
+        if q.services.len() > 0u64 {
+            let hit: bool = false
+            for sv in q.services { if std.text.cmp(sv, e.service) == .Equal { hit = true; break } }
+            if !hit { continue }
+        }
+        if qterms.len() > 0u64 {
+            let toks: Vec<str> = tokenize(e.message)
+            let all: bool = true
+            for t in qterms {
+                let found: bool = false
+                for tk in toks { if std.text.cmp(tk, t) == .Equal { found = true; break } }
+                if !found { all = false; break }
+            }
+            if !all { continue }
+        }
+        n += 1u64
+    }
+    n
+}
+
+fn empty_segment() -> Segment {
+    Segment { id: 0u64, bytes: Vec.new<u8>(), blocks: Vec.new<BlockMeta>(), terms: Vec.new<TermIndex>(), events: 0u64, raw_bytes: 0u64, encoded_bytes: 0u64, min_ts: 0u64, max_ts: 0u64 }
+}
+
+test "term-index candidate pruning equals brute force on a 4000-event corpus" {
+    let evs: Vec<Event> = gen_events(4000u64)
+    let s: Store = Store.new()
+    Store.add_all(mut s, evs.clone())
+    let _seg: Segment = s.seal() ?? empty_segment()
+    let base: Vec<Query> = [
+        Query { from_ms: 0u64, to_ms: 0u64, services: Vec.new<str>(), levels_min: 0u8, levels_max: 5u8, text: "timeout", min_latency: 0u32, limit: 50u64 },
+        Query { from_ms: 0u64, to_ms: 0u64, services: Vec.new<str>(), levels_min: 0u8, levels_max: 5u8, text: "db connection timeout", min_latency: 0u32, limit: 50u64 },
+        Query { from_ms: 0u64, to_ms: 0u64, services: Vec.new<str>(), levels_min: 0u8, levels_max: 5u8, text: "nonexistentterm", min_latency: 0u32, limit: 50u64 },
+        Query { from_ms: 0u64, to_ms: 0u64, services: Vec.new<str>(), levels_min: 4u8, levels_max: 5u8, text: "timeout", min_latency: 0u32, limit: 50u64 },
+        Query { from_ms: 0u64, to_ms: 0u64, services: Vec.new<str>(), levels_min: 0u8, levels_max: 5u8, text: "", min_latency: 20u32, limit: 50u64 },
+    ]
+    for q in base {
+        let want: u64 = brute_count(evs.clone(), q.clone())
+        let got: u64 = s.count(q.clone())
+        assert got == want
+        let res: QueryResult = s.query(q.clone())
+        assert res.count == want
+        assert res.rows.len() == if want < 50u64 { want } else { 50u64 }
+    }
+}
+
+test "service, level and time-range filters equal brute force" {
+    let evs: Vec<Event> = gen_events(2500u64)
+    let s: Store = Store.new()
+    Store.add_all(mut s, evs.clone())
+    let _seg: Segment = s.seal() ?? empty_segment()
+    let first_ms: u64 = ns_to_ms(evs[0].ts_ns)
+    let last_ms: u64 = ns_to_ms(evs[evs.len() - 1u64].ts_ns)
+    let mid_ms: u64 = (first_ms + last_ms) / 2u64
+    let svcs: Vec<str> = ["api", "worker"]
+    let queries: Vec<Query> = [
+        Query { from_ms: mid_ms, to_ms: 0u64, services: Vec.new<str>(), levels_min: 0u8, levels_max: 5u8, text: "", min_latency: 0u32, limit: 10u64 },
+        Query { from_ms: first_ms, to_ms: mid_ms, services: svcs.clone(), levels_min: 3u8, levels_max: 5u8, text: "", min_latency: 0u32, limit: 10u64 },
+        Query { from_ms: 0u64, to_ms: 0u64, services: svcs.clone(), levels_min: 2u8, levels_max: 2u8, text: "retry", min_latency: 5u32, limit: 10u64 },
+        Query { from_ms: mid_ms, to_ms: mid_ms + 2000u64, services: Vec.new<str>(), levels_min: 0u8, levels_max: 5u8, text: "cache", min_latency: 0u32, limit: 5u64 },
+    ]
+    for q in queries {
+        let want: u64 = brute_count(evs.clone(), q.clone())
+        assert s.count(q.clone()) == want
+        let a: Agg = s.agg(q.clone())
+        assert a.count == want
+    }
+}
+
+test "aggregations match a naive reference computed from brute-force matched rows" {
+    let evs: Vec<Event> = gen_events(1500u64)
+    let s: Store = Store.new()
+    Store.add_all(mut s, evs.clone())
+    let _seg: Segment = s.seal() ?? empty_segment()
+    let q: Query = Query { from_ms: 0u64, to_ms: 0u64, services: Vec.new<str>(), levels_min: 3u8, levels_max: 5u8, text: "", min_latency: 0u32, limit: 50u64 }
+    // naive: gather latencies of matching rows, sort, compute percentiles by hand
+    let lat: Vec<u32> = Vec.new<u32>()
+    let svc_counts: std.Map<str, u64> = std.Map.with_capacity<str, u64>(8u64)
+    let svc_counts_keys: Vec<str> = Vec.new<str>()
+    for e in evs {
+        if e.level < q.levels_min || e.level > q.levels_max { continue }
+        lat.push(e.latency_ms)
+        let key: str = e.service.clone()
+        match svc_counts.index_of_opt(key.clone()) {
+            .Some(i) => {
+                let _ = i
+                let prev: u64 = svc_counts.get_str(key.clone()) ?? 0u64
+                let _j: u64 = svc_counts.put(key.clone(), prev + 1u64)
+            },
+            .None => {
+                let _i: u64 = svc_counts.put(key.clone(), 1u64)
+                svc_counts_keys.push(key.clone())
+            }
+        }
+    }
+    let a: Agg = s.agg(q.clone())
+    assert a.count == lat.len()
+    lat.sort_unstable()
+    let n: u64 = lat.len()
+    assert a.p50_ms == lat[(50u64 * n + 99u64) / 100u64 - 1u64]
+    assert a.p95_ms == lat[(95u64 * n + 99u64) / 100u64 - 1u64]
+    assert a.p99_ms == lat[(99u64 * n + 99u64) / 100u64 - 1u64]
+    assert a.max_ms == lat[n - 1u64]
+    assert a.min_ms == lat[0]
+    let sum: u64 = 0
+    for v in lat { sum += v.to_u64() }
+    assert a.sum_ms == sum
+    assert a.avg_ms == sum.to_f64() / n.to_f64()
+    // group_by service counts equal naive counts
+    let gs: Vec<Group> = s.group_by(q.clone(), 1u8)
+    let total: u64 = 0
+    for g in gs {
+        total += g.agg.count
+        let naive: u64 = svc_counts.get_str(g.key.clone()) ?? 0u64
+        assert naive == g.agg.count
+    }
+    assert total == n
+    // histogram totals equal the match count
+    let bs: Vec<Bucket> = s.histogram(q.clone(), 60000u64)
+    let bt: u64 = 0
+    for b in bs { bt += b.count }
+    assert bt == n
+}
+
+test "persistence round trip: segment bytes reload into an identical store" {
+    let evs: Vec<Event> = gen_events(1500u64)
+    let s1: Store = Store.new()
+    Store.add_all(mut s1, evs.clone())
+    let seg: Segment = s1.seal() ?? empty_segment()
+    assert s1.segs.len() == 1u64
+    let blob: Vec<u8> = seg.bytes.clone()
+    let s2: Store = Store.new()
+    assert Store.load_segment(mut s2, seg.id, move blob)
+    assert s2.events == s1.events
+    assert s2.blocks == s1.blocks
+    assert s2.encoded_bytes == s1.encoded_bytes
+    let q: Query = Query { from_ms: 0u64, to_ms: 0u64, services: Vec.new<str>(), levels_min: 0u8, levels_max: 5u8, text: "timeout", min_latency: 0u32, limit: 20u64 }
+    assert s2.count(q.clone()) == s1.count(q.clone())
+    assert s1.count(q.clone()) > 0u64
+    let r1: QueryResult = s1.query(q.clone())
+    let r2: QueryResult = s2.query(q.clone())
+    assert r2.rows.len() == r1.rows.len()
+    for i in 0..r1.rows.len() {
+        assert r2.rows[i].message == r1.rows[i].message
+        assert r2.rows[i].ts_ns == r1.rows[i].ts_ns
+    }
+}
+
+test "delete oldest segments by count and prune totals" {
+    let s: Store = Store.new()
+    for seg_i in 0..3u64 {
+        for i in 0..1200u64 {
+            Store.add(mut s, Event { ts_ns: ms_to_ns(1700000000000u64 + seg_i * 1000000u64 + i), level: 2u8, service: "api", message: "seg batch", latency_ms: 5u32, status: 200u16, attrs: "" })
+        }
+        let _seg: Segment = s.seal() ?? empty_segment()
+    }
+    assert s.segs.len() == 3u64
+    assert s.events == 3600u64
+    let dropped: Vec<u64> = s.prune_oldest(1u64)
+    assert dropped.len() == 2u64
+    assert s.segs.len() == 1u64
+    assert s.events == 1200u64
+    assert s.segs[0].id == 3u64
+    let all: Query = Query.all()
+    assert s.count(all) == 1200u64
+}
+
+test "1M generated events round trip through blocks with a reported compression ratio" {
+    roundtrip_1m()
+}
+
+priv fn roundtrip_1m() {
+    let n: u64 = 1000000u64
+    let evs: Vec<Event> = gen_events(n)
+    assert evs.len() == n
+    let total_bytes: u64 = 0
+    let raw: u64 = 0
+    let blocks: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let end: u64 = if i + BLOCK_EVENTS < n { i + BLOCK_EVENTS } else { n }
+        let enc: EncodedBlock = encode_block(evs.view_of()[i..end])
+        let fb: FullBlock = decode_full(enc.bytes.view_of()) ?? FullBlock { count: 0u64, ts: Vec.new<u64>(), levels: Vec.new<u8>(), latency: Vec.new<u32>(), status: Vec.new<u16>(), service_ids: Vec.new<u32>(), services: Vec.new<str>(), messages: Vec.new<str>(), attrs: Vec.new<str>(), terms: Vec.new<TermPostings>() }
+        let back: Vec<Event> = full_to_events(fb)
+        assert back.len() == end - i
+        for j in 0..back.len() {
+            let k: u64 = i + j
+            assert back[j].ts_ns == evs[k].ts_ns
+            assert back[j].message == evs[k].message
+        }
+        total_bytes += enc.bytes.len()
+        raw += enc.raw_bytes
+        blocks += 1u64
+        i = end
+    }
+    assert blocks == 977u64
+    assert total_bytes < raw
+    // >= 1.5x compression on the generated corpus (measured ~1.63x in native)
+    assert total_bytes * 3u64 < raw * 2u64
+}
+

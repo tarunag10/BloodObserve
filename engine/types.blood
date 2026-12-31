@@ -1,0 +1,135 @@
+namespace blood_observe
+
+/// Maximum events stored in one columnar block. A block is the unit of compression and the
+/// granularity of the timestamp range index.
+pub const BLOCK_EVENTS: u64 = 1024
+/// Maximum events accepted in one ingest batch (CLI or HTTP).
+pub const MAX_BATCH_EVENTS: u64 = 100_000
+/// Maximum message length in bytes; longer messages are truncated at ingest.
+pub const MAX_MESSAGE_BYTES: u64 = 4096
+/// Maximum attrs tail length in bytes; longer tails are truncated at ingest.
+pub const MAX_ATTRS_BYTES: u64 = 1024
+
+pub const LEVEL_TRACE: u8 = 0
+pub const LEVEL_DEBUG: u8 = 1
+pub const LEVEL_INFO: u8 = 2
+pub const LEVEL_WARN: u8 = 3
+pub const LEVEL_ERROR: u8 = 4
+pub const LEVEL_FATAL: u8 = 5
+pub const LEVEL_MAX: u8 = 5
+
+/// One observability event. `ts_ns` is the timestamp in nanoseconds since the Unix epoch,
+/// `level` is 0..5 (trace..fatal), `latency_ms`/`status` are 0 when not applicable.
+pub struct Event {
+    pub ts_ns: u64,
+    pub level: u8,
+    pub service: str,
+    pub message: str,
+    pub latency_ms: u32,
+    pub status: u16,
+    pub attrs: str,
+}
+
+pub fn Event.empty() -> Event {
+    Event { ts_ns: 0u64, level: 2u8, service: "", message: "", latency_ms: 0u32, status: 0u16, attrs: "" }
+}
+
+pub fn level_from_str(s: str) -> Option<u8> {
+    match s {
+        "trace" => .Some(0u8),
+        "debug" => .Some(1u8),
+        "info" => .Some(2u8),
+        "warn" | "warning" => .Some(3u8),
+        "error" | "err" => .Some(4u8),
+        "fatal" => .Some(5u8),
+        _ => .None,
+    }
+}
+
+pub fn level_name(level: u8) -> str {
+    match level {
+        0u8 => "trace",
+        1u8 => "debug",
+        2u8 => "info",
+        3u8 => "warn",
+        4u8 => "error",
+        _ => "fatal",
+    }
+}
+
+/// Truncates `s` to at most `max` bytes without splitting a UTF-8 code point.
+pub fn truncate_utf8(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let cut: u64 = max
+    let i: u64 = cut
+    while i > 0 && (std.text.byte(s, i) & 192u8) == 128u8 { i -= 1 }
+    let sb: [u8] = s
+    std.text.from_utf8_lossy(sb[0..i])
+}
+
+/// Lowercases an ASCII string (bytes >= 128 pass through unchanged).
+pub fn ascii_lower(s: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len())
+    for i in 0..s.len() {
+        let b: u8 = std.text.byte(s, i)
+        if b >= 65u8 && b <= 90u8 { out.push(b + 32u8) } else { out.push(b) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Tokenizer shared by the block term index, the query engine and the bench baseline:
+/// ASCII alphanumeric runs, lowercased, minimum length 2. Bytes >= 128 stay inside a token.
+pub fn tokenize(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(text.len() / 6 + 2)
+    let n: u64 = text.len()
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = std.text.byte(text, i)
+        if is_token_byte(b) {
+            let start: u64 = i
+            i += 1
+            while i < n && is_token_byte(std.text.byte(text, i)) { i += 1 }
+            if i - start >= 2u64 {
+                let bytes: Vec<u8> = Vec.with_capacity<u8>(i - start)
+                let j: u64 = start
+                while j < i {
+                    let c: u8 = std.text.byte(text, j)
+                    if c >= 65u8 && c <= 90u8 { bytes.push(c + 32u8) } else { bytes.push(c) }
+                    j += 1
+                }
+                out.push(std.text.from_utf8_lossy(bytes.view_of()))
+            }
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+pub fn is_token_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b >= 128u8
+}
+
+/// Milliseconds to nanoseconds, saturating (a u64 ms value above ~1.8e13 clamps).
+pub fn ms_to_ns(ms: u64) -> u64 {
+    std.u64.saturating_mul(ms, 1_000_000u64)
+}
+
+/// Nanoseconds to milliseconds (floored).
+pub fn ns_to_ms(ns: u64) -> u64 {
+    ns / 1_000_000u64
+}
+
+/// Clamps an event into the store's bounds: message <= 4096 B, attrs <= 1024 B, unknown level
+/// becomes info. Services are truncated at 128 bytes so a dictionary entry stays small.
+pub fn sanitize_event(e: Event) -> Event {
+    Event {
+        ts_ns: e.ts_ns,
+        level: if e.level > LEVEL_MAX { LEVEL_INFO } else { e.level },
+        service: truncate_utf8(e.service, 128u64),
+        message: truncate_utf8(e.message, MAX_MESSAGE_BYTES),
+        latency_ms: e.latency_ms,
+        status: e.status,
+        attrs: truncate_utf8(e.attrs, MAX_ATTRS_BYTES),
+    }
+}

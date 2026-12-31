@@ -1,0 +1,266 @@
+namespace blood_observe
+
+/// Structured query (there is no text query language). `from_ms`/`to_ms` bound the event
+/// timestamp inclusively; 0 means unbounded. `text` is a space-separated AND of terms.
+/// `limit` 0 means the default of 50 rows.
+pub struct Query {
+    pub from_ms: u64,
+    pub to_ms: u64,
+    pub services: Vec<str>,
+    pub levels_min: u8,
+    pub levels_max: u8,
+    pub text: str,
+    pub min_latency: u32,
+    pub limit: u64,
+}
+
+pub fn Query.all() -> Query {
+    Query {
+        from_ms: 0u64,
+        to_ms: 0u64,
+        services: Vec.new<str>(),
+        levels_min: 0u8,
+        levels_max: LEVEL_MAX,
+        text: "",
+        min_latency: 0u32,
+        limit: 50u64,
+    }
+}
+
+/// Exact latency aggregation over matched rows.
+pub struct Agg {
+    pub count: u64,
+    pub sum_ms: u64,
+    pub avg_ms: f64,
+    pub min_ms: u32,
+    pub max_ms: u32,
+    pub p50_ms: u32,
+    pub p95_ms: u32,
+    pub p99_ms: u32,
+}
+
+pub fn Agg.empty() -> Agg {
+    Agg { count: 0u64, sum_ms: 0u64, avg_ms: 0.0f64, min_ms: 0u32, max_ms: 0u32, p50_ms: 0u32, p95_ms: 0u32, p99_ms: 0u32 }
+}
+
+pub struct Group {
+    pub key: str,
+    pub agg: Agg,
+}
+
+pub struct Bucket {
+    pub start_ms: u64,
+    pub count: u64,
+    pub p95_ms: u32,
+}
+
+pub struct NamedCount {
+    pub key: str,
+    pub count: u64,
+}
+
+/// Nearest-rank percentile over ascending `vals`: index = ceil(p/100 * n) - 1.
+/// Exact (no sketch): the caller sorts the full value list first.
+pub fn percentile(vals: [u32], p: u64) -> u32 {
+    let n: u64 = vals.len()
+    if n == 0u64 { return 0u32 }
+    let rank: u64 = (p * n + 99u64) / 100u64
+    if rank == 0u64 { rank = 1u64 }
+    if rank > n { rank = n }
+    vals[rank - 1u64]
+}
+
+/// Sorts `lat` ascending and computes count/sum/avg/min/max/p50/p95/p99 exactly.
+pub fn agg_of(mut lat: Vec<u32>) -> Agg {
+    let n: u64 = lat.len()
+    if n == 0u64 { return Agg.empty() }
+    lat.sort_unstable()
+    let sum: u64 = 0
+    for v in lat { sum += v.to_u64() }
+    Agg {
+        count: n,
+        sum_ms: sum,
+        avg_ms: sum.to_f64() / n.to_f64(),
+        min_ms: lat[0],
+        max_ms: lat[n - 1u64],
+        p50_ms: percentile(lat.view_of(), 50u64),
+        p95_ms: percentile(lat.view_of(), 95u64),
+        p99_ms: percentile(lat.view_of(), 99u64),
+    }
+}
+
+/// Lowercased distinct query terms for `text` (same tokenizer as the block term index).
+pub fn query_terms(text: str) -> Vec<str> {
+    let toks: Vec<str> = tokenize(text)
+    let out: Vec<str> = Vec.with_capacity<str>(toks.len())
+    for t in toks {
+        let dup: bool = false
+        for o in out { if std.text.cmp(o, t) == .Equal { dup = true; break } }
+        if !dup { out.push(t.clone()) }
+    }
+    out
+}
+
+fn lower_bound_terms(terms: [TermPostings], term: str) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = terms.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if std.text.cmp(terms[mid].term, term) == .Less { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+/// Block-local event ids that contain every query term (intersection of the block's postings).
+fn text_candidates(terms: [TermPostings], qterms: [str], count: u64) -> Vec<u32> {
+    let cand: Vec<u32> = Vec.with_capacity<u32>(64u64)
+    if qterms.len() == 0u64 {
+        for i in 0..count { cand.push(i.to_u32()) }
+        return cand
+    }
+    let first: u64 = lower_bound_terms(terms, qterms[0])
+    if first >= terms.len() || std.text.cmp(terms[first].term, qterms[0]) != .Equal {
+        return cand
+    }
+    let cur: Vec<u32> = terms[first].events.clone()
+    for k in 1..qterms.len() {
+        let at: u64 = lower_bound_terms(terms, qterms[k])
+        if at >= terms.len() || std.text.cmp(terms[at].term, qterms[k]) != .Equal {
+            return Vec.new<u32>()
+        }
+        let other: Vec<u32> = terms[at].events
+        let next: Vec<u32> = Vec.with_capacity<u32>(cur.len())
+        let i: u64 = 0
+        let j: u64 = 0
+        while i < cur.len() && j < other.len() {
+            if cur[i] == other[j] { next.push(cur[i]); i += 1u64; j += 1u64 }
+            else if cur[i] < other[j] { i += 1u64 } else { j += 1u64 }
+        }
+        cur = next
+        if cur.len() == 0u64 { break }
+    }
+    for id in cur { cand.push(id) }
+    cand
+}
+
+/// Applies the row filters to the decoded columns of one block and returns matching local ids.
+/// Works for both [[LightBlock]] and [[FullBlock]] columns (they share these field shapes).
+fn filter_ids(
+    count: u64,
+    ts: [u64],
+    levels: [u8],
+    lat: [u32],
+    service_ids: [u32],
+    services: [str],
+    terms: [TermPostings],
+    q: Query,
+    qterms: [str],
+    from_ns: u64,
+    to_ns: u64,
+) -> Vec<u32> {
+    let nd: u64 = services.len()
+    let svc_ok: Vec<u8> = Vec.with_capacity<u8>(nd)
+    for j in 0..nd { svc_ok.push(0u8) }
+    if q.services.len() == 0u64 {
+        for j in 0..nd { svc_ok[j] = 1u8 }
+    } else {
+        for j in 0..nd {
+            let ok: bool = false
+            for k in 0..q.services.len() {
+                if std.text.cmp(services[j], q.services[k]) == .Equal { ok = true; break }
+            }
+            svc_ok[j] = if ok { 1u8 } else { 0u8 }
+        }
+    }
+    let cand: Vec<u32> = text_candidates(terms, qterms, count)
+    let out: Vec<u32> = Vec.with_capacity<u32>(cand.len())
+    for c in cand {
+        let e: u64 = c.to_u64()
+        let t: u64 = ts[e]
+        if t < from_ns || t > to_ns { continue }
+        let lv: u8 = levels[e]
+        if lv < q.levels_min || lv > q.levels_max { continue }
+        if svc_ok[service_ids[e]] == 0u8 { continue }
+        if q.min_latency > 0u32 && lat[e] < q.min_latency { continue }
+        out.push(c)
+    }
+    out
+}
+
+/// Shared candidate + row filter over a decoded block's columns.
+pub fn match_light(b: LightBlock, q: Query, qterms: [str], from_ns: u64, to_ns: u64) -> Vec<u32> {
+    filter_ids(b.count, b.ts.view_of(), b.levels.view_of(), b.latency.view_of(), b.service_ids.view_of(), b.services.view_of(), b.terms.view_of(), q, qterms, from_ns, to_ns)
+}
+
+pub fn match_full(b: FullBlock, q: Query, qterms: [str], from_ns: u64, to_ns: u64) -> Vec<u32> {
+    filter_ids(b.count, b.ts.view_of(), b.levels.view_of(), b.latency.view_of(), b.service_ids.view_of(), b.services.view_of(), b.terms.view_of(), q, qterms, from_ns, to_ns)
+}
+
+/// Group key for `mode`: 1 = service, 2 = level name, 3 = minute bucket start (decimal ms).
+pub fn group_key(mode: u8, ts_ns: u64, level: u8, service: str) -> str {
+    if mode == 1u8 { return service.clone() }
+    if mode == 2u8 { return level_name(level).clone() }
+    let start_ms: u64 = (ns_to_ms(ts_ns) / 60000u64) * 60000u64
+    "${start_ms}"
+}
+
+fn group_less(a: Group, b: Group) -> bool {
+    if a.agg.count != b.agg.count { return a.agg.count > b.agg.count }
+    std.text.cmp(a.key, b.key) == .Less
+}
+
+/// Inserts `g` into `gs` keeping count-descending, key-ascending order.
+pub fn insert_group(mut gs: Vec<Group>, g: Group) {
+    gs.push(g.clone())
+    let n: u64 = gs.len()
+    let i: u64 = n - 1u64
+    let cur: Group = gs[i].clone()
+    let j: u64 = i
+    while j > 0u64 && group_less(cur, gs[j - 1u64]) {
+        gs[j] = gs[j - 1u64].clone()
+        j -= 1u64
+    }
+    gs[j] = cur
+}
+
+test "nearest-rank percentile is exact" {
+    let vals: Vec<u32> = [10u32, 20u32, 30u32, 40u32, 50u32, 60u32, 70u32, 80u32, 90u32, 100u32]
+    assert percentile(vals.view_of(), 50u64) == 50u32
+    assert percentile(vals.view_of(), 95u64) == 100u32
+    assert percentile(vals.view_of(), 99u64) == 100u32
+    assert percentile(vals.view_of(), 0u64) == 10u32
+    let one: Vec<u32> = [7u32]
+    assert percentile(one.view_of(), 99u64) == 7u32
+    let empty: Vec<u32> = Vec.new<u32>()
+    assert percentile(empty.view_of(), 50u64) == 0u32
+}
+
+test "agg_of computes exact count, avg and percentiles" {
+    let lat: Vec<u32> = [30u32, 10u32, 20u32, 40u32, 100u32]
+    let a: Agg = agg_of(mut lat)
+    assert a.count == 5u64
+    assert a.sum_ms == 200u64
+    assert a.avg_ms == 40.0f64
+    assert a.min_ms == 10u32
+    assert a.max_ms == 100u32
+    assert a.p50_ms == 30u32
+    assert a.p95_ms == 100u32
+    assert a.p99_ms == 100u32
+}
+
+test "query terms are lowercased, distinct and tokenised" {
+    let ts: Vec<str> = query_terms("Error TIMEOUT err")
+    assert ts.len() == 3u64
+    assert ts[0] == "error"
+    assert ts[1] == "timeout"
+    assert ts[2] == "err"
+    let none: Vec<str> = query_terms("  !!  ")
+    assert none.len() == 0u64
+}
+
+test "group keys bucket levels, services and minutes" {
+    assert group_key(1u8, 1700000000000000000u64, 2u8, "api") == "api"
+    assert group_key(2u8, 1700000000000000000u64, 4u8, "api") == "error"
+    let minute: str = group_key(3u8, 1700000000123000000u64, 2u8, "api")
+    assert minute == "1699999980000"
+}

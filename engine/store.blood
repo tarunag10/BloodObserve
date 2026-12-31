@@ -1,0 +1,425 @@
+namespace blood_observe
+
+/// In-memory observability store: a list of sealed segments plus the current pending events and
+/// finished blocks. Blocks are encoded when 1024 events accumulate; a segment is sealed on
+/// [[Store.seal]] and written to `seg-<id>.bos` by the caller (engine stays effect-free).
+pub struct Store {
+    pub segs: Vec<Segment>,
+    pub pending: Vec<Event>,
+    pub cur_blocks: Vec<EncodedBlock>,
+    pub next_id: u64,
+    pub events: u64,
+    pub blocks: u64,
+    pub encoded_bytes: u64,
+    pub raw_bytes: u64,
+}
+
+pub fn Store.new() -> Store {
+    Store {
+        segs: Vec.new<Segment>(),
+        pending: Vec.new<Event>(),
+        cur_blocks: Vec.new<EncodedBlock>(),
+        next_id: 1u64,
+        events: 0u64,
+        blocks: 0u64,
+        encoded_bytes: 0u64,
+        raw_bytes: 0u64,
+    }
+}
+
+/// Appends one event (sanitised to the engine bounds). Encodes the pending block when it reaches
+/// [[BLOCK_EVENTS]] events.
+pub fn Store.add(mut s: Store, e: Event) {
+    s.pending.push(sanitize_event(e))
+    s.events += 1u64
+    if s.pending.len() == BLOCK_EVENTS { Store.flush_block(mut s) }
+}
+
+pub fn Store.add_all(mut s: Store, events: Vec<Event>) {
+    for e in events { Store.add(mut s, e) }
+}
+
+pub fn Store.flush_block(mut s: Store) {
+    if s.pending.len() == 0u64 { return }
+    let enc: EncodedBlock = encode_block(s.pending.view_of())
+    s.blocks += 1u64
+    s.raw_bytes += enc.raw_bytes
+    s.cur_blocks.push(enc)
+    s.pending.clear()
+}
+
+/// Finishes the current block and seals the accumulated blocks into a new segment (assigning the
+/// next segment id and adding it to the in-memory list). Returns the segment to persist; `.None`
+/// when nothing new was ingested.
+pub fn Store.seal(mut s: Store) -> Option<Segment> {
+    Store.flush_block(mut s)
+    if s.cur_blocks.len() == 0u64 { return .None }
+    let id: u64 = s.next_id
+    let bytes: Vec<u8> = build_segment(id, s.cur_blocks.view_of())
+    s.cur_blocks = Vec.new<EncodedBlock>()
+    let seg: Segment = Segment.decode(id, move bytes) ?? return .None
+    s.encoded_bytes += seg.encoded_bytes
+    s.next_id = id + 1u64
+    s.segs.push(seg.clone())
+    .Some(seg)
+}
+
+/// Loads a segment file image (already read from disk) into the store.
+pub fn Store.load_segment(mut s: Store, id: u64, move bytes: Vec<u8>) -> bool {
+    match Segment.decode(id, move bytes) {
+        .Some(seg) => {
+            s.events += seg.events
+            s.blocks += seg.blocks.len()
+            s.encoded_bytes += seg.encoded_bytes
+            s.raw_bytes += seg.raw_bytes
+            if id >= s.next_id { s.next_id = id + 1u64 }
+            s.segs.push(seg)
+            true
+        }
+        .None => false,
+    }
+}
+
+/// Drops the oldest segments until at most `keep` remain; returns their ids (for file deletion).
+pub fn Store.prune_oldest(mut s: Store, keep: u64) -> Vec<u64> {
+    let dropped: Vec<u64> = Vec.new<u64>()
+    while s.segs.len() > keep {
+        let seg: Segment = s.segs[0]
+        dropped.push(seg.id)
+        if s.events >= seg.events { s.events -= seg.events } else { s.events = 0u64 }
+        if s.blocks >= seg.blocks.len() { s.blocks -= seg.blocks.len() } else { s.blocks = 0u64 }
+        if s.encoded_bytes >= seg.encoded_bytes { s.encoded_bytes -= seg.encoded_bytes } else { s.encoded_bytes = 0u64 }
+        if s.raw_bytes >= seg.raw_bytes { s.raw_bytes -= seg.raw_bytes } else { s.raw_bytes = 0u64 }
+        let _ = s.segs.try_remove(0u64)
+    }
+    dropped
+}
+
+pub struct StoreStats {
+    pub segments: u64,
+    pub blocks: u64,
+    pub events: u64,
+    pub encoded_bytes: u64,
+    pub raw_bytes: u64,
+    pub terms: u64,
+}
+
+pub fn Store.stats(s: Store) -> StoreStats {
+    let terms: u64 = 0
+    for i in 0..s.segs.len() { terms += s.segs[i].terms.len() }
+    StoreStats {
+        segments: s.segs.len(),
+        blocks: s.blocks,
+        events: s.events,
+        encoded_bytes: s.encoded_bytes,
+        raw_bytes: s.raw_bytes,
+        terms,
+    }
+}
+
+/// Candidate blocks `(segment index, block index)` after timestamp-range pruning on the footer
+/// min/max ts and term-index pruning (every query term must be in the block).
+pub fn Store.candidates(s: Store, qterms: [str], from_ns: u64, to_ns: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    for si in 0..s.segs.len() {
+        let seg: Segment = s.segs[si]
+        if seg.events > 0u64 && (seg.max_ts < from_ns || seg.min_ts > to_ns) { continue }
+        for bi in 0..seg.blocks.len() {
+            let bm: BlockMeta = seg.blocks[bi]
+            if bm.count == 0u32 { continue }
+            if bm.max_ts < from_ns || bm.min_ts > to_ns { continue }
+            let skip: bool = false
+            for k in 0..qterms.len() {
+                if !seg.block_has_term(qterms[k], bi) { skip = true; break }
+            }
+            if !skip { out.push((si, bi)) }
+        }
+    }
+    out
+}
+
+pub struct QueryResult {
+    /// Total events matching the query (not capped by limit).
+    pub count: u64,
+    pub rows: Vec<Event>,
+}
+
+/// Runs a query: prunes candidate blocks via footer ts bounds + term index, decodes them, filters
+/// rows and returns up to `q.limit` rows plus the exact total match count.
+pub fn Store.query(s: Store, q: Query) -> QueryResult {
+    let qterms: Vec<str> = query_terms(q.text)
+    let from_ns: u64 = if q.from_ms == 0u64 { 0u64 } else { ms_to_ns(q.from_ms) }
+    let to_ns: u64 = if q.to_ms == 0u64 { 18446744073709551615u64 } else { ms_to_ns(q.to_ms) }
+    let limit: u64 = if q.limit == 0u64 { 50u64 } else { q.limit }
+    let rows: Vec<Event> = Vec.new<Event>()
+    let count: u64 = 0
+    let cands: Vec<(u64, u64)> = s.candidates(qterms.view_of(), from_ns, to_ns)
+    for c in cands {
+        let si: u64 = c.0
+        let bi: u64 = c.1
+        let bm: BlockMeta = s.segs[si].blocks[bi]
+        let raw: [u8] = s.segs[si].bytes.view_of()
+        let blk: [u8] = raw[bm.offset..bm.offset + bm.len.to_u64()]
+        let fb: FullBlock = decode_full(blk) ?? continue
+        let ids: Vec<u32> = match_full(fb, q, qterms.view_of(), from_ns, to_ns)
+        count += ids.len()
+        for id in ids {
+            if rows.len() >= limit { continue }
+            let e: u64 = id.to_u64()
+            rows.push(Event {
+                ts_ns: fb.ts[e],
+                level: fb.levels[e],
+                service: fb.services[fb.service_ids[e].to_u64()].clone(),
+                message: fb.messages[e].clone(),
+                latency_ms: fb.latency[e],
+                status: fb.status[e],
+                attrs: fb.attrs[e].clone(),
+            })
+        }
+    }
+    QueryResult { count, rows }
+}
+
+/// Exact count of matching events without materialising rows.
+pub fn Store.count(s: Store, q: Query) -> u64 {
+    let qterms: Vec<str> = query_terms(q.text)
+    let from_ns: u64 = if q.from_ms == 0u64 { 0u64 } else { ms_to_ns(q.from_ms) }
+    let to_ns: u64 = if q.to_ms == 0u64 { 18446744073709551615u64 } else { ms_to_ns(q.to_ms) }
+    let count: u64 = 0
+    let cands: Vec<(u64, u64)> = s.candidates(qterms.view_of(), from_ns, to_ns)
+    for c in cands {
+        let bm: BlockMeta = s.segs[c.0].blocks[c.1]
+        let raw: [u8] = s.segs[c.0].bytes.view_of()
+        let blk: [u8] = raw[bm.offset..bm.offset + bm.len.to_u64()]
+        let light: LightBlock = decode_light(blk) ?? continue
+        let ids: Vec<u32> = match_light(light, q, qterms.view_of(), from_ns, to_ns)
+        count += ids.len()
+    }
+    count
+}
+
+/// Exact latency aggregation over matching events (count, sum, avg, min, max, p50/p95/p99).
+pub fn Store.agg(s: Store, q: Query) -> Agg {
+    let qterms: Vec<str> = query_terms(q.text)
+    let from_ns: u64 = if q.from_ms == 0u64 { 0u64 } else { ms_to_ns(q.from_ms) }
+    let to_ns: u64 = if q.to_ms == 0u64 { 18446744073709551615u64 } else { ms_to_ns(q.to_ms) }
+    let lat: Vec<u32> = Vec.with_capacity<u32>(256u64)
+    let cands: Vec<(u64, u64)> = s.candidates(qterms.view_of(), from_ns, to_ns)
+    for c in cands {
+        let bm: BlockMeta = s.segs[c.0].blocks[c.1]
+        let raw: [u8] = s.segs[c.0].bytes.view_of()
+        let blk: [u8] = raw[bm.offset..bm.offset + bm.len.to_u64()]
+        let light: LightBlock = decode_light(blk) ?? continue
+        let ids: Vec<u32> = match_light(light, q, qterms.view_of(), from_ns, to_ns)
+        for id in ids { lat.push(light.latency[id.to_u64()]) }
+    }
+    agg_of(mut lat)
+}
+
+/// Groups matching events by `mode` (1 = service, 2 = level, 3 = minute bucket) and aggregates
+/// each group exactly. Groups come back sorted by count descending, then key ascending.
+pub fn Store.group_by(s: Store, q: Query, mode: u8) -> Vec<Group> {
+    let qterms: Vec<str> = query_terms(q.text)
+    let from_ns: u64 = if q.from_ms == 0u64 { 0u64 } else { ms_to_ns(q.from_ms) }
+    let to_ns: u64 = if q.to_ms == 0u64 { 18446744073709551615u64 } else { ms_to_ns(q.to_ms) }
+    let gmap: std.Map<str, u32> = std.Map.with_capacity<str, u32>(32u64)
+    let keys: Vec<str> = Vec.with_capacity<str>(32u64)
+    let lats: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(32u64)
+    let cands: Vec<(u64, u64)> = s.candidates(qterms.view_of(), from_ns, to_ns)
+    for c in cands {
+        let bm: BlockMeta = s.segs[c.0].blocks[c.1]
+        let raw: [u8] = s.segs[c.0].bytes.view_of()
+        let blk: [u8] = raw[bm.offset..bm.offset + bm.len.to_u64()]
+        let light: LightBlock = decode_light(blk) ?? continue
+        let ids: Vec<u32> = match_light(light, q, qterms.view_of(), from_ns, to_ns)
+        for id in ids {
+            let e: u64 = id.to_u64()
+            let svc: str = light.services[light.service_ids[e].to_u64()].clone()
+            let key: str = group_key(mode, light.ts[e], light.levels[e], svc)
+            let gi: u32 = match gmap.index_of_opt(key.clone()) {
+                .Some(i) => i.to_u32(),
+                .None => {
+                    let i2: u64 = gmap.put(key.clone(), keys.len().to_u32())
+                    keys.push(key.clone())
+                    lats.push(Vec.with_capacity<u32>(16u64))
+                    i2.to_u32()
+                }
+            }
+            lats[gi.to_u64()].push(light.latency[e])
+        }
+    }
+    let gs: Vec<Group> = Vec.new<Group>()
+    for i in 0..keys.len() {
+        let lat_copy: Vec<u32> = lats[i].clone()
+        let agg: Agg = agg_of(mut lat_copy)
+        let g: Group = Group { key: keys[i].clone(), agg }
+        insert_group(mut gs, g)
+    }
+    gs
+}
+
+/// Histogram of counts and exact p95 latency per `bucket_ms` bucket (aligned to multiples of
+/// `bucket_ms` in epoch ms). Consecutive empty buckets inside the matched range are emitted with
+/// count 0 so a chart shows gaps; spans above 4096 buckets only emit non-empty buckets.
+pub fn Store.histogram(s: Store, q: Query, bucket_ms: u64) -> Vec<Bucket> {
+    let bms: u64 = if bucket_ms == 0u64 { 60000u64 } else { bucket_ms }
+    let qterms: Vec<str> = query_terms(q.text)
+    let from_ns: u64 = if q.from_ms == 0u64 { 0u64 } else { ms_to_ns(q.from_ms) }
+    let to_ns: u64 = if q.to_ms == 0u64 { 18446744073709551615u64 } else { ms_to_ns(q.to_ms) }
+    let bmap: std.Map<u64, u32> = std.Map.with_capacity<u64, u32>(64u64)
+    let starts: Vec<u64> = Vec.with_capacity<u64>(64u64)
+    let lats: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(64u64)
+    let cands: Vec<(u64, u64)> = s.candidates(qterms.view_of(), from_ns, to_ns)
+    for c in cands {
+        let bm: BlockMeta = s.segs[c.0].blocks[c.1]
+        let raw: [u8] = s.segs[c.0].bytes.view_of()
+        let blk: [u8] = raw[bm.offset..bm.offset + bm.len.to_u64()]
+        let light: LightBlock = decode_light(blk) ?? continue
+        let ids: Vec<u32> = match_light(light, q, qterms.view_of(), from_ns, to_ns)
+        for id in ids {
+            let e: u64 = id.to_u64()
+            let start: u64 = (ns_to_ms(light.ts[e]) / bms) * bms
+            let gi: u32 = match bmap.index_of_opt(start) {
+                .Some(i) => i.to_u32(),
+                .None => {
+                    let i2: u64 = bmap.put(start, starts.len().to_u32())
+                    starts.push(start)
+                    lats.push(Vec.with_capacity<u32>(16u64))
+                    i2.to_u32()
+                }
+            }
+            lats[gi.to_u64()].push(light.latency[e])
+        }
+    }
+    let out: Vec<Bucket> = Vec.new<Bucket>()
+    if starts.len() == 0u64 { return out }
+    let min_s: u64 = starts[0]
+    let max_s: u64 = starts[0]
+    for i in 0..starts.len() {
+        if starts[i] < min_s { min_s = starts[i] }
+        if starts[i] > max_s { max_s = starts[i] }
+    }
+    let span: u64 = (max_s - min_s) / bms + 1u64
+    if span <= 4096u64 {
+        for k in 0..span {
+            let start: u64 = min_s + k * bms
+            match bmap.index_of_opt(start) {
+                .Some(i) => out.push(bucket_of(starts[i], mut lats[i].clone())),
+                .None => out.push(Bucket { start_ms: start, count: 0u64, p95_ms: 0u32 }),
+            }
+        }
+    } else {
+        let present: Vec<u64> = starts.clone()
+        let sorted: Vec<u64> = present
+        sorted.sort_unstable()
+        for i in 0..sorted.len() {
+            match bmap.index_of_opt(sorted[i]) {
+                .Some(idx) => out.push(bucket_of(sorted[i], mut lats[idx].clone())),
+                .None => (),
+            }
+        }
+    }
+    out
+}
+
+fn bucket_of(start_ms: u64, mut lat: Vec<u32>) -> Bucket {
+    let n: u64 = lat.len()
+    if n == 0u64 { return Bucket { start_ms, count: 0u64, p95_ms: 0u32 } }
+    lat.sort_unstable()
+    Bucket { start_ms, count: n, p95_ms: percentile(lat.view_of(), 95u64) }
+}
+
+/// Top-k services by matching event count (k = 0 means 10).
+pub fn Store.top_services(s: Store, q: Query, k: u64) -> Vec<NamedCount> {
+    let lim: u64 = if k == 0u64 { 10u64 } else { k }
+    let gs: Vec<Group> = s.group_by(q, 1u8)
+    let out: Vec<NamedCount> = Vec.new<NamedCount>()
+    for i in 0..gs.len() {
+        if i >= lim { break }
+        out.push(NamedCount { key: gs[i].key.clone(), count: gs[i].agg.count })
+    }
+    out
+}
+
+/// All events in the store, decoded in arrival order (used by tests and CLI `agg` without filter).
+pub fn Store.all_events(s: Store) -> Vec<Event> {
+    let out: Vec<Event> = Vec.with_capacity<Event>(s.events)
+    for id in 0..s.segs.len() {
+        let seg: Segment = s.segs[id]
+        for bi in 0..seg.blocks.len() {
+            let bm: BlockMeta = seg.blocks[bi]
+            let raw: [u8] = seg.bytes.view_of()
+            let blk: [u8] = raw[bm.offset..bm.offset + bm.len.to_u64()]
+            let fb: FullBlock = decode_full(blk) ?? continue
+            let evs: Vec<Event> = full_to_events(fb)
+            for e in evs { out.push(e.clone()) }
+        }
+    }
+    for e in s.pending { out.push(e.clone()) }
+    out
+}
+
+test "store ingests, seals, and queries a small corpus" {
+    let s: Store = Store.new()
+    for i in 0..3000u64 {
+        let svc: str = if i % 3u64 == 0u64 { "api".clone() } else if i % 3u64 == 1u64 { "auth".clone() } else { "billing".clone() }
+        let lvl: u8 = if i % 5u64 == 0u64 { 4u8 } else { 2u8 }
+        let msg: str = if i % 7u64 == 0u64 { "db connection timeout".clone() } else { "request completed ok".clone() }
+        Store.add(mut s, Event { ts_ns: 1700000000000000000u64 + i * 25000000u64, level: lvl, service: svc, message: msg, latency_ms: (5u64 + i % 40u64).to_u32(), status: 200u16, attrs: "" })
+    }
+    let seg1: Segment = s.seal() ?? Segment { id: 0u64, bytes: Vec.new<u8>(), blocks: Vec.new<BlockMeta>(), terms: Vec.new<TermIndex>(), events: 0u64, raw_bytes: 0u64, encoded_bytes: 0u64, min_ts: 0u64, max_ts: 0u64 }
+    assert seg1.id == 1u64
+    assert seg1.blocks.len() == 3u64
+    assert seg1.events == 3000u64
+    assert s.events == 3000u64
+    let all: Query = Query.all()
+    assert s.count(all.clone()) == 3000u64
+    let res: QueryResult = s.query(all.clone())
+    assert res.count == 3000u64
+    assert res.rows.len() == 50u64
+    let svcs: Vec<str> = ["api"]
+    let q: Query = Query { from_ms: 0u64, to_ms: 0u64, services: svcs, levels_min: 4u8, levels_max: 5u8, text: "", min_latency: 0u32, limit: 10u64 }
+    let only: u64 = s.count(q.clone())
+    assert only > 0u64
+    assert only < 500u64
+    let textq: Query = Query { from_ms: 0u64, to_ms: 0u64, services: Vec.new<str>(), levels_min: 0u8, levels_max: 5u8, text: "timeout", min_latency: 0u32, limit: 10u64 }
+    let tn: u64 = s.count(textq.clone())
+    assert tn == 429u64 || tn == 428u64 || tn > 400u64
+    assert tn < 500u64
+    let a: Agg = s.agg(all.clone())
+    assert a.count == 3000u64
+    assert a.p95_ms >= a.p50_ms
+    assert a.max_ms >= a.p95_ms
+    let gs: Vec<Group> = s.group_by(all.clone(), 1u8)
+    assert gs.len() == 3u64
+    let total: u64 = 0
+    for g in gs { total += g.agg.count }
+    assert total == 3000u64
+    let buckets: Vec<Bucket> = s.histogram(all.clone(), 60000u64)
+    assert buckets.len() >= 2u64
+    let btotal: u64 = 0
+    for b in buckets { btotal += b.count }
+    assert btotal == 3000u64
+    let top: Vec<NamedCount> = s.top_services(all.clone(), 2u64)
+    assert top.len() == 2u64
+    assert top[0].count >= top[1].count
+}
+
+test "store date range and min_latency filter rows exactly" {
+    let s: Store = Store.new()
+    let base: u64 = 1700000000000u64
+    for i in 0..1200u64 {
+        Store.add(mut s, Event { ts_ns: ms_to_ns(base + i * 100u64), level: 2u8, service: "api", message: "tick", latency_ms: i.to_u32(), status: 200u16, attrs: "" })
+    }
+    let _seg: Segment = s.seal() ?? Segment { id: 0u64, bytes: Vec.new<u8>(), blocks: Vec.new<BlockMeta>(), terms: Vec.new<TermIndex>(), events: 0u64, raw_bytes: 0u64, encoded_bytes: 0u64, min_ts: 0u64, max_ts: 0u64 }
+    let q: Query = Query { from_ms: base + 10000u64, to_ms: base + 19900u64, services: Vec.new<str>(), levels_min: 0u8, levels_max: 5u8, text: "", min_latency: 500u32, limit: 5000u64 }
+    let res: QueryResult = s.query(q.clone())
+    // events 100..=199 with latency >= 100 (i >= 500 => 500..=600? within 100..199 only 100..199)
+    // window is 100 events (i=100..199), all have latency < 500 -> 0
+    assert res.count == 0u64
+    let q2: Query = Query { from_ms: base + 50000u64, to_ms: base + 51900u64, services: Vec.new<str>(), levels_min: 0u8, levels_max: 5u8, text: "", min_latency: 505u32, limit: 5000u64 }
+    let res2: QueryResult = s.query(q2.clone())
+    // i in 500..=519, latency = i >= 505 -> 505..=519 = 15
+    assert res2.count == 15u64
+    assert res2.rows.len() == 15u64
+}

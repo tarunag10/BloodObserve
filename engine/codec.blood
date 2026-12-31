@@ -1,0 +1,178 @@
+namespace blood_observe
+
+/// Binary codec primitives: unsigned LEB128 varints, ZigZag signed varints, and Gorilla-style
+/// delta-of-delta timestamps. Everything is little-endian and bounds-checked on decode.
+///
+/// Appends `x` as an unsigned LEB128 varint.
+@overflow(wrap)
+pub fn push_varint(mut out: std.bytes.Bytes, x: u64) {
+    let v: u64 = x
+    while v >= 128u64 {
+        out.push_byte(((v & 127u64) | 128u64).to_u8())
+        v = v >> 7u64
+    }
+    out.push_byte(v.to_u8())
+}
+
+/// Appends `x` as a ZigZag-encoded signed LEB128 varint.
+pub fn push_svarint(mut out: std.bytes.Bytes, x: i64) {
+    push_varint(mut out, bind.zigzag(x))
+}
+
+/// Reads one unsigned LEB128 varint; `.None` on truncation or a >64-bit value.
+@overflow(wrap)
+pub fn read_varint(mut r: std.bytes.Reader) -> Option<u64> {
+    let v: u64 = 0
+    let shift: u64 = 0
+    while shift <= 63u64 {
+        let b: u8 = r.u8() ?? return .None
+        if shift == 63u64 && b > 1u8 { return .None }
+        v = v | ((b & 127u8).to_u64() << shift)
+        if b < 128u8 { return .Some(v) }
+        shift += 7u64
+    }
+    .None
+}
+
+/// Reads one ZigZag-encoded signed varint.
+pub fn read_svarint(mut r: std.bytes.Reader) -> Option<i64> {
+    let raw: u64 = read_varint(mut r) ?? return .None
+    .Some(bind.unzigzag(raw))
+}
+
+/// Appends a length-prefixed UTF-8 string.
+pub fn push_str(mut out: std.bytes.Bytes, s: str) {
+    push_varint(mut out, s.len())
+    out.push_str(s)
+}
+
+/// Reads a length-prefixed UTF-8 string. Refuses lengths over `max_bytes`.
+pub fn read_str(mut r: std.bytes.Reader, max_bytes: u64) -> Option<str> {
+    let n: u64 = read_varint(mut r) ?? return .None
+    if n > max_bytes { return .None }
+    let raw: [u8] = r.take(n) ?? return .None
+    .Some(std.text.from_utf8_lossy(raw))
+}
+
+/// Encodes `count` timestamps with delta-of-delta: the first value as u64 LE, then for every
+/// later value a ZigZag varint of
+/// `(ts[i] - ts[i-1]) - (ts[i-1] - ts[i-2])`.
+///
+/// All arithmetic wraps modulo 2^64 (the u64 delta converts to its two's-complement i64), so
+/// equal timestamps, out-of-order and decreasing sequences round-trip exactly.
+pub fn encode_timestamps(mut out: std.bytes.Bytes, ts: [u64]) {
+    if ts.len() == 0 { return }
+    let first: u64 = ts[0]
+    out.push_u64_le(first)
+    let prev: u64 = first
+    let prev_delta: i64 = 0
+    for i in 1..ts.len() {
+        let cur: u64 = ts[i]
+        let delta: i64 = cur.wrapping_sub(prev).to_i64()
+        let dod: i64 = delta.wrapping_sub(prev_delta)
+        push_svarint(mut out, dod)
+        prev_delta = delta
+        prev = cur
+    }
+}
+
+/// Decodes `count` timestamps written by [[encode_timestamps]]. `.None` on a truncated stream.
+pub fn decode_timestamps(mut r: std.bytes.Reader, count: u64) -> Option<Vec<u64>> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(count)
+    if count == 0u64 { return .Some(out) }
+    let first: u64 = r.u64_le() ?? return .None
+    out.push(first)
+    let prev: u64 = first
+    let prev_delta: i64 = 0
+    let i: u64 = 1
+    while i < count {
+        let dod: i64 = read_svarint(mut r) ?? return .None
+        let delta: i64 = prev_delta.wrapping_add(dod)
+        let cur: u64 = prev.wrapping_add(delta.to_u64())
+        out.push(cur)
+        prev_delta = delta
+        prev = cur
+        i += 1
+    }
+    .Some(out)
+}
+
+/// Reads `count` ZigZag-varint latency values (clamped into u32).
+pub fn read_u32_column(mut r: std.bytes.Reader, count: u64) -> Option<Vec<u32>> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(count)
+    for _ in 0..count {
+        let v: i64 = read_svarint(mut r) ?? return .None
+        out.push(if v < 0i64 { 0u32 } else if v > 4294967295i64 { 4294967295u32 } else { v.to_u32() })
+    }
+    .Some(out)
+}
+
+/// Reads `count` ZigZag-varint status values (clamped into u16).
+pub fn read_u16_column(mut r: std.bytes.Reader, count: u64) -> Option<Vec<u16>> {
+    let out: Vec<u16> = Vec.with_capacity<u16>(count)
+    for _ in 0..count {
+        let v: i64 = read_svarint(mut r) ?? return .None
+        out.push(if v < 0i64 { 0u16 } else if v > 65535i64 { 65535u16 } else { v.to_u16() })
+    }
+    .Some(out)
+}
+
+test "varint and zigzag round trip at boundaries" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    let vals: Vec<u64> = [0u64, 1u64, 127u64, 128u64, 300u64, 16384u64, 4294967296u64, 18446744073709551615u64]
+    for x in vals { push_varint(mut out, x) }
+    let r: std.bytes.Reader = std.bytes.Reader.new(out.view_of())
+    let rd = r
+    for x in vals {
+        let got: u64 = read_varint(mut rd) ?? 999999u64
+        assert got == x
+    }
+    assert rd.remaining() == 0u64
+}
+
+test "signed varints are short for small magnitudes" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+    let vals: Vec<i64> = [0i64, -1i64, 1i64, -64i64, 64i64, -100000i64, 100000i64, -9007199254740993i64]
+    for x in vals { push_svarint(mut out, x) }
+    assert out.len() <= 40u64
+    let rd: std.bytes.Reader = std.bytes.Reader.new(out.view_of())
+    for x in vals {
+        let got: i64 = read_svarint(mut rd) ?? 123456789i64
+        assert got == x
+    }
+}
+
+test "truncated varint fails cleanly" {
+    let bad: [u8] = [128u8, 128u8]
+    let rd: std.bytes.Reader = std.bytes.Reader.new(bad)
+    assert read_varint(mut rd) is .None
+}
+
+test "delta-of-delta round trips sorted, equal, decreasing and out-of-order timestamps" {
+    let cases: Vec<Vec<u64>> = [
+        [1000u64, 1010u64, 1020u64, 1030u64],
+        [5u64, 5u64, 5u64, 5u64],
+        [100u64, 90u64, 80u64, 70u64],
+        [500u64, 100u64, 900u64, 900u64, 0u64, 18446744073709551615u64, 42u64],
+        [1700000000000000000u64, 1700000000010000001u64, 1700000000010000002u64],
+    ]
+    for c in cases {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+        encode_timestamps(mut out, c.view_of())
+        let rd: std.bytes.Reader = std.bytes.Reader.new(out.view_of())
+        let back: Vec<u64> = decode_timestamps(mut rd, c.len()) ?? Vec.new<u64>()
+        assert back.len() == c.len()
+        for i in 0..c.len() { assert back[i] == c[i] }
+        assert rd.remaining() == 0u64
+    }
+}
+
+test "sorted regular timestamps compress to about one byte per value" {
+    let ts: Vec<u64> = Vec.with_capacity<u64>(64)
+    for i in 0..64u64 { ts.push(1700000000000000000u64 + i * 1000000u64) }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    encode_timestamps(mut out, ts.view_of())
+    assert out.len() > 8u64
+    // 8-byte first value, a 3-byte first delta, then one byte per zero dod.
+    assert out.len() <= 8u64 + 4u64 + 63u64
+}
