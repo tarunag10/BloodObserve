@@ -12,7 +12,7 @@ Works end-to-end (verified on this host, Blood 0.0.28):
 - **CLI** (`main.blood`) — `ingest <events.jsonl> --data DIR [--keep N]` (batches of at most 100k events, one segment per batch; `--keep N` prunes to the newest N segments and deletes their files), `query --data DIR [--from-ms N --to-ms N --service s --min-level warn --text "err timeout" --min-latency N --limit 50] [--json]`, `agg --data DIR --group-by service|level|minute [--range-ms N] [--top N] [--json]` (markdown table; `--top N` lists top services by count), `bench [n] [--file corpus.jsonl] [--reps 7]`, `gen [n]`, `serve [--port 8121] [--data DIR]`, `help`. Exit codes: 0 ok, 1 I/O, 2 usage.
 - **HTTP API + dashboard** (`server.blood`, `web_ui.blood`) — `GET /`, `/api/health`, `/api/stats`; `POST /api/ingest` (JSON array or JSONL), `/api/query`, `/api/agg`, `/api/histogram`. Seeds 5000 synthetic events on first start when empty; every ingest seals a new segment file under `--data`. Dashboard: cards (events, events/s, p95 ms, error %, bytes on disk), canvas histogram of events per minute with a p95 overlay, per-service latency table, filterable live log table, auto-refresh toggle, "load demo data (5k)" button. Inline CSS/JS, no CDN.
 - **Tests** — `blood test`: 32 tests, all green (native): codec/varint/delta-of-delta bounds, block round trip + compression + term postings, segment footer/term index, store ingest/seal/query, term-index pruning equals brute force on a 4000-event corpus, service/level/range filters equal brute force, aggregations equal a naive reference, persistence round trip, prune-oldest, 1M-event block round trip, generator determinism, and 8 HTTP tests via `http.call` (dashboard, health/stats, query, agg, histogram, ingest array + JSONL, 400 cases).
-- **Benchmark** (`bench/bench.py` → `bench/results.json`) — 200k corpus from `bloodobserve gen 200000`, median of 3 runs: Blood 484 ms to parse+encode (984k events/s, 31.46 B/event, 1.60×) vs pure-Python same-algorithm baseline 2,846 ms (111k events/s) and sqlite3 1,682 ms (452k events/s). Query medians beat Python by 17–75× and sqlite3 on 4 of 5 queries; sqlite3 wins Q1 time-range count by 0.5 ms. Counts (and p95 value, group count) are asserted equal across all three engines on every run; Blood and the Python baseline produce byte-identical segments (same `encode_bytes`).
+- **Benchmark** (`bench/bench.py` → `bench/results.json`) — 200k corpus from `bloodobserve gen 200000`, median of 3 runs: Blood 438 ms to parse+encode (1012k events/s, 31.46 B/event, 1.60×) vs pure-Python same-algorithm baseline 2793 ms (125k events/s) and sqlite3 1435 ms (503k events/s). Query medians beat Python by 39–72× and sqlite3 on 4 of 5 queries; sqlite3 wins Q1 time-range count by 1.3 ms. Counts (and p95 value, group count) are asserted equal across all three engines on every run; Blood and the Python baseline produce byte-identical segments (same `encode_bytes`).
 
 Partial / caveats:
 
@@ -170,7 +170,7 @@ Details: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ## Benchmark
 
-**Measured on this host** — AMD EPYC Processor (with IBPB), 8 cores, 23.5 GB RAM, Linux 6.8.0-163-generic x86_64, Blood 0.0.28 (`#de7e0ab5`), Python 3.14.9, sqlite3 3.53.1, 2026-12-31T09:53:19Z.
+**Measured on this host** — AMD EPYC Processor (with IBPB), 8 cores, 23.5 GB RAM, Linux-6.8.0-163-generic-x86_64-with-glibc2.39, Blood 0.0.28 (`#de7e0ab5`), Python 3.14.9, sqlite3 3.53.1, 2026-12-31T10:09:03+00:00.
 
 Command: `~/.hermes/cache/scratch/bench-venv/bin/python bench/bench.py --runs 3 --reps 7 --n 200000` (after `blood build -o app`). Corpus: `bench/corpus.jsonl` = 200,000 events from `./app gen 200000` (fixed seed), read from the same file by all three engines. Medians of 3 runs; each query's p50/p95 is a per-run nearest-rank over 7 reps, then median across runs. Blood runs `./app bench 200000 --file bench/corpus.jsonl --reps 7`; the Python baseline (`bench/baseline.py`) implements the same block byte layout, the same segment footer/term index and the same 5 queries; sqlite3 (`bench/sqlite_baseline.py`) loads the same rows into an in-memory table with an index on `(ts_ms, service)` and runs SQL (exact percentiles via `ORDER BY latency_ms LIMIT 1 OFFSET nearest_rank`). Raw runs and host info: `bench/results.json`.
 
@@ -178,9 +178,9 @@ Command: `~/.hermes/cache/scratch/bench-venv/bin/python bench/bench.py --runs 3 
 
 | engine | parse ms | encode/load ms | total ms | events/s | bytes/event | compression |
 | --- | --- | --- | --- | --- | --- | --- |
-| Blood (native) | 273.892 | 203.178 | 483.275 | 984,358 | 31.46 | 1.60× |
-| Python columnar | 1,090.581 | 1,793.846 | 2,845.566 | 111,492 | 31.46 | 1.60× |
-| sqlite3 | 1,239.500 | 442.134 | 1,681.635 | 452,351 | n/a | n/a |
+| Blood (native) | 241.263 | 197.681 | 438.944 | 1,011,731 | 31.46 | 1.60× |
+| Python columnar | 1152.293 | 1604.621 | 2793.253 | 124,640 | 31.46 | 1.60× |
+| sqlite3 | 1038.334 | 397.524 | 1435.858 | 503,115 | n/a | n/a |
 
 Blood and the Python baseline emit byte-identical segments (`encode_bytes` = 6,291,748; logical uncompressed `raw_bytes` = 10,061,664), which cross-validates the codec implementation. sqlite3's "load ms" is INSERT + `CREATE INDEX idx_ts_service`; its parse ms is `json.loads` per line.
 
@@ -188,19 +188,18 @@ Blood and the Python baseline emit byte-identical segments (`encode_bytes` = 6,2
 
 | query | matched | Blood p50 | Blood p95 | Python p50 | Python p95 | sqlite3 p50 | sqlite3 p95 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Q1 time-range count (first 40% of span) | 79,949 | 4.787 | 5.110 | 339.842 | 358.590 | **4.260** | 4.544 |
-| Q2 text term "timeout" count | 25,050 | **11.069** | 12.440 | 805.586 | 938.473 | 30.253 | 32.336 |
-| Q3 service = "api" count | 90,004 | **14.010** | 15.078 | 849.472 | 980.156 | 15.669 | 17.640 |
-| Q4 exact p95 latency (all events) | 200,000 | **17.407** | 18.949 | 938.134 | 995.879 | 216.179 | 258.666 |
-| Q5 group_by service (count/p50/p95/p99) | 200,000 | **26.362** | 26.661 | 953.090 | 1,072.452 | 898.107 | 1,044.954 |
+| Q1 time-range count (first 40% of span) | 79,949 | 5.232 | 5.608 | 311.941 | 326.961 | **3.958** | 4.180 |
+| Q2 text term "timeout" count | 25,050 | **11.347** | 12.689 | 817.540 | 869.420 | 28.500 | 31.272 |
+| Q3 service = "api" count | 90,004 | **12.782** | 13.561 | 816.392 | 889.825 | 14.693 | 23.212 |
+| Q4 exact p95 latency (all events) | 200,000 | **15.639** | 16.530 | 880.647 | 924.754 | 196.933 | 225.253 |
+| Q5 group_by service (count/p50/p95/p99) | 200,000 | **23.355** | 26.164 | 905.354 | 957.906 | 880.978 | 1050.454 |
 
 | aggregate | Blood p50 ms | Python p50 ms | sqlite3 p50 ms |
 | --- | --- | --- | --- |
-| group_by service (whole store) | 24.621 | 977.781 | 863.557 |
-| decode all blocks (full round trip) | 32.637 | 771.017 | n/a |
+| group_by service (whole store) | 24.154 | 876.491 | 856.463 |
+| decode all blocks (full round trip) | 32.173 | 706.812 | n/a |
 
-Losses, stated honestly: **sqlite3 beats Blood on Q1** (4.260 ms vs 4.787 ms) because SQLite's B-tree index answers a pure timestamp-range count without decoding columns at all, while Blood decodes the timestamp + level + latency + service + term columns of every overlapping block. Blood is only marginally ahead of sqlite3 on Q3 (14.0 vs 15.7 ms); sqlite3 scans for `service = 'api'` because the only index is `(ts_ms, service)` and the query has no ts bound, and Blood still has to decode 196 blocks. Blood beats the pure-Python same-algorithm baseline on everything (17–75× on queries, 5.9× on parse+encode, 20× on group-by). Python's `json.loads` (1.09 s) is 4× slower than Blood's compiled JSON line decoder here, but the encode gap (204 ms vs 1.79 s) is the real algorithmic win (interpreted varint loops vs native). Compression is 1.60× — modest, and the main reason is that message/term dictionaries are stored as plain UTF-8 with varint ids; see the roadmap.
-
+Losses, stated honestly: **sqlite3 beats Blood on Q1** (3.958 ms vs 5.232 ms) because SQLite's B-tree index answers a pure timestamp-range count without decoding columns at all, while Blood decodes the timestamp + level + latency + service + term columns of every overlapping block. On Q3 Blood is ahead of sqlite3 (12.782 ms vs 14.693 ms) because sqlite3 scans for `service = 'api'` (the only index is `(ts_ms, service)` and the query has no ts bound) while Blood decodes 196 blocks. Blood beats the pure-Python same-algorithm baseline on every query (39–72× p50), on parse+encode (8.1× encode only, 6.4× including JSONL parse) and on group-by (36×). Compression is 1.60× — modest, and the main reason is that message/term dictionaries are stored as plain UTF-8 with varint ids; see the roadmap.
 ## Roadmap
 
 1. Column compression: level RLE, per-column zstd/deflate, float XOR (Gorilla) for latency histograms, message token dictionaries with separator codes.
