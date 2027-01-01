@@ -5,3 +5,4 @@ bench/corpus.jsonl
 bench/__pycache__/
 *.bos
 *.jsonl
+.vercel/
