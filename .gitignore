@@ -6,3 +6,4 @@ bench/__pycache__/
 *.bos
 *.jsonl
 .vercel/
+*.pyc
