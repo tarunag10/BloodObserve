@@ -11,7 +11,7 @@ Each engine is run 3 times; the median of each metric is reported. Result counts
 latency value, and the group count) are asserted equal across engines before anything is written.
 
 Usage (from repo root, after `blood build -o app`):
-    ~/.hermes/cache/scratch/bench-venv/bin/python bench/bench.py [--runs 3] [--reps 7] [--n 200000]
+    python3 bench/bench.py [--runs 3] [--reps 7] [--n 200000]
 Writes bench/results.json and prints a markdown table.
 """
 from __future__ import annotations
